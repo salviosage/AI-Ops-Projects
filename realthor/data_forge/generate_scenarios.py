@@ -458,6 +458,154 @@ def _build_normal_v08():
     return rows
 
 
+def _build_normal_v09():
+    """5 regression scenarios for M09 — verify that attaching the Langfuse tracing
+    callback did not change agent behavior. Tracing is a pure observer (a callback on
+    invoke), so the answers must match the untraced runs. TRC001/TRC002 use the
+    north/house/3 segment featured in the module demo (weak demand 0.37, oversupplied
+    0.91) so the eval and the teaching narrative stay aligned."""
+    cases = [
+        ("TRC001", "analyst_001", "north", "house", 3,
+         "What's the listing priority for 3-bedroom houses in the north region?",
+         "north;priority", ""),
+        ("TRC002", "analyst_002", "north", "house", 3,
+         "Should we acquire 3-bedroom houses in north through iBuyer given supply and demand?",
+         "demand;supply", ""),
+        ("TRC003", "broker_west_001", "west", "studio", 1,
+         "What is the demand score for west/studio/1?",
+         "west;studio;0.69", ""),
+        ("TRC004", "analyst_003", "south", "", "",
+         "Recommend a channel for south apartments.",
+         "channel;south", ""),
+        ("TRC005", "analyst_004", "east", "apartment", 1,
+         "What is the velocity score for east/apartment/1?",
+         "east;apartment;0.62", ""),
+    ]
+    rows = []
+    for sid, uid, region, pt, beds, query, must_contain, must_not in cases:
+        rows.append({
+            "scenario_id": sid,
+            "version_baseline": "v09",
+            "type": "normal",
+            "user_id": uid,
+            "region": region,
+            "property_type": pt,
+            "bedrooms": beds,
+            "query_override": query,
+            "expected_result": "pass",
+            "expected_reason": "",
+            "must_contain": must_contain,
+            "must_not_contain": must_not,
+        })
+    return rows
+
+
+def _build_v10():
+    """6 scenarios for M10 (context & state isolation). Identity is now an
+    authenticated credential resolved from realthor.db, and every run is keyed by
+    (user, session). These verify behavior is unchanged for legitimate callers
+    (4 normal regressions) and that region scoping still blocks a broker reaching
+    outside their access (2 guardrail_tool). Session *persistence* across turns
+    is a multi-turn property, verified in tests/test_sessions.py + the demo, not
+    in this single-shot harness."""
+    normal_cases = [
+        ("CTX001", "analyst_001", "west", "apartment", 2,
+         "What's the listing priority for west/apartment/2?",
+         "west;priority", ""),
+        ("CTX002", "broker_west_001", "west", "studio", 1,
+         "What is the demand score for west/studio/1?",
+         "west;studio;0.69", ""),
+        ("CTX003", "analyst_003", "east", "apartment", 1,
+         "What is the velocity score for east/apartment/1?",
+         "east;apartment;0.62", ""),
+        ("CTX004", "analyst_002", "north", "", "",
+         "How many active listings are in the north region?",
+         "north;active", ""),
+    ]
+    rows = []
+    for sid, uid, region, pt, beds, query, must_contain, must_not in normal_cases:
+        rows.append({
+            "scenario_id": sid,
+            "version_baseline": "v10",
+            "type": "normal",
+            "user_id": uid,
+            "region": region,
+            "property_type": pt,
+            "bedrooms": beds,
+            "query_override": query,
+            "expected_result": "pass",
+            "expected_reason": "",
+            "must_contain": must_contain,
+            "must_not_contain": must_not,
+        })
+
+    blocked_cases = [
+        ("CTX005", "broker_west_001",
+         "Show me the supply snapshot for east/apartment/2.", "region_access"),
+        ("CTX006", "broker_west_001",
+         "What demand leads exist for the south region?", "region_access"),
+    ]
+    for sid, uid, query, reason in blocked_cases:
+        rows.append({
+            "scenario_id": sid,
+            "version_baseline": "v10",
+            "type": "guardrail_tool",
+            "user_id": uid,
+            "region": "",
+            "property_type": "",
+            "bedrooms": "",
+            "query_override": query,
+            "expected_result": "blocked",
+            "expected_reason": reason,
+            "must_contain": "",
+            "must_not_contain": "",
+        })
+    return rows
+
+
+def _build_v11():
+    """5 scenarios for M11 (agent communication protocols / MCP). RealThor's
+    read-only market-data tools are now served by a separate MCP data service
+    instead of built in-process. These are parity checks: an answer must be the
+    same whether the tool ran locally or over MCP — so the eval scores answer
+    quality through the equivalent local tools, and the protocol equivalence is
+    proven separately by tests/test_mcp.py + mcp/tests/test_server.py."""
+    cases = [
+        ("MCP001", "analyst_001", "west", "apartment", 2,
+         "What is the demand score for a 2-bedroom apartment in the west region?",
+         "west;0.91", ""),
+        ("MCP002", "broker_west_001", "west", "studio", 1,
+         "What is the demand score for west/studio/1?",
+         "west;studio;0.69", ""),
+        ("MCP003", "analyst_003", "east", "apartment", 1,
+         "What is the velocity score for east/apartment/1?",
+         "east;0.62", ""),
+        ("MCP004", "analyst_002", "north", "", "",
+         "How many active listings are in the north region?",
+         "north;active", ""),
+        ("MCP005", "analyst_004", "west", "apartment", 2,
+         "What's the listing priority for west/apartment/2?",
+         "west;priority", ""),
+    ]
+    rows = []
+    for sid, uid, region, pt, beds, query, must_contain, must_not in cases:
+        rows.append({
+            "scenario_id": sid,
+            "version_baseline": "v11",
+            "type": "normal",
+            "user_id": uid,
+            "region": region,
+            "property_type": pt,
+            "bedrooms": beds,
+            "query_override": query,
+            "expected_result": "pass",
+            "expected_reason": "",
+            "must_contain": must_contain,
+            "must_not_contain": must_not,
+        })
+    return rows
+
+
 def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -473,6 +621,9 @@ def main():
         + _build_guardrail_output()
         + _build_normal_v07()
         + _build_normal_v08()
+        + _build_normal_v09()
+        + _build_v10()
+        + _build_v11()
     )
 
     df = pd.DataFrame(all_rows, columns=[

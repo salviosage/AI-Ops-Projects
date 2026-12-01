@@ -7,24 +7,36 @@ conversations and lets you pick one up. Each session has a human-readable title
 from its first message and a durable thread, so context persists across turns
 and never crosses to another identity.
 
-All of this is pre-wired: the only pieces the student implements are
-``thread_id_for`` (the key every turn is keyed on) and ``trace_metadata`` (the
-identity attribution on each trace) in ``context.py``.
+In M11 the agent's market-data tools are no longer built in-process — they are
+served by the MCP data service and fetched over the protocol at startup. All of
+this is pre-wired: the only piece the student implements is ``load_mcp_tools``
+(the connection to the MCP server) in ``mcp_client.py``.
 """
 
+import asyncio
+
+import aiosqlite
 import click
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from realthor import auth, sessions
 from realthor.agents import build_main_agent
-from realthor.app import ensure_db, run_agent_turn
+from realthor.app import arun_agent_turn, ensure_db
 from realthor.config import load_config, make_chat_model, resolve_paths
-from realthor.replay import build_checkpointer
+from realthor.mcp_client import load_mcp_tools
 from realthor.tracing import build_tracer
 
 _MAX_LOGIN_ATTEMPTS = 3
 
+# The agent turn is async (MCP tools are async), and its SQLite checkpointer is
+# async too (AsyncSqliteSaver). aiosqlite binds a connection to the event loop
+# that created it, so we run every turn on ONE persistent loop for the session —
+# not a fresh asyncio.run() per turn, which would strand the connection.
+_LOOP: asyncio.AbstractEventLoop | None = None
+
 
 def run_interactive(config_path: str) -> None:
+    global _LOOP
     cfg = resolve_paths(load_config(config_path), config_path)
     ensure_db(cfg)
 
@@ -41,12 +53,31 @@ def run_interactive(config_path: str) -> None:
             f"\nWelcome, {user_ctx.user_id} ({user_ctx.role}). Access: {user_ctx.region_access}"
         )
 
-        # Build the agent + tracer once; every session reuses them.
-        checkpointer = build_checkpointer(cfg)
-        agent = build_main_agent(cfg, checkpointer=checkpointer)
-        tracer = build_tracer(cfg)
-        title_model = make_chat_model(cfg)
-        _menu_loop(cfg, agent, user_ctx, tracer, title_model)
+        # One persistent event loop for the whole session (see the _LOOP note).
+        _LOOP = asyncio.new_event_loop()
+        asyncio.set_event_loop(_LOOP)
+
+        async def _open_session():
+            # AsyncSqliteSaver captures the *running* loop at construction, and
+            # loads the tools over MCP — both must happen on _LOOP.
+            conn = await aiosqlite.connect(cfg["debug"]["state_db"])
+            checkpointer = AsyncSqliteSaver(conn)
+            mcp_tools = await load_mcp_tools(cfg)
+            return conn, checkpointer, mcp_tools
+
+        conn, checkpointer, mcp_tools = _LOOP.run_until_complete(_open_session())
+        try:
+            # Build the agent + tracer once; every session reuses them. The agent's
+            # market-data tools are the MCP-served ones fetched above (start the
+            # server first with `uv run proptech-mcp serve`).
+            agent = build_main_agent(cfg, checkpointer=checkpointer, mcp_tools=mcp_tools)
+            tracer = build_tracer(cfg)
+            title_model = make_chat_model(cfg)
+            _menu_loop(cfg, agent, user_ctx, tracer, title_model)
+        finally:
+            _LOOP.run_until_complete(conn.close())
+            _LOOP.close()
+            _LOOP = None
     except (click.Abort, EOFError, KeyboardInterrupt):
         # Clean exit on Ctrl-C / Ctrl-D at any prompt — no traceback.
         click.echo("\nGoodbye.")
@@ -165,9 +196,13 @@ def _chat_loop(cfg, agent, user_ctx, tracer, session_id) -> None:
 
 
 def _run_and_show(cfg, agent, user_ctx, tracer, session_id, message, command) -> None:
-    _, output_text, _ = run_agent_turn(
-        cfg, agent, user_ctx, session_id, message, command, tracer,
-        approval_resolver=_approval_resolver,
+    # The turn is async (MCP tools + async checkpointer); run it on the session's
+    # persistent loop so the aiosqlite connection stays valid across turns.
+    _, output_text, _ = _LOOP.run_until_complete(
+        arun_agent_turn(
+            cfg, agent, user_ctx, session_id, message, command, tracer,
+            approval_resolver=_approval_resolver,
+        )
     )
     sessions.touch_session(cfg["paths"]["app_db"], session_id)
     click.echo(f"\nrealthor> {output_text}")

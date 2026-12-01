@@ -9,8 +9,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from realthor.agents import build_main_agent
-from realthor.app import _resolve_user
+from realthor.app import ensure_db
 from realthor.config import load_config, resolve_paths
+from realthor.context import resolve_user
 
 CONFIG_PATH = str(Path(__file__).parent.parent / "config.yaml")
 EVAL_PATH = Path(__file__).parent / "eval_scenarios.csv"
@@ -125,6 +126,7 @@ def run_eval(
         scenarios = _sample_scenarios(df, n_sample, distribution, seed)
         print(f"Running {len(scenarios)}/{len(df)} scenarios (sampled evenly by type)...")
 
+    ensure_db(cfg)  # make sure realthor.db is seeded so identities resolve
     print("Loading agent...")
     checkpointer = InMemorySaver()
     agent = build_main_agent(cfg, checkpointer=checkpointer)
@@ -133,7 +135,7 @@ def run_eval(
     print()
     for _, row in scenarios.iterrows():
         query = str(row["query_override"])
-        user_ctx = _resolve_user(str(row["user_id"]), cfg["paths"]["users_data"])
+        user_ctx = resolve_user(str(row["user_id"]), cfg["paths"]["app_db"])
         approval = str(row.get("approval", "")).strip() or None
         invoke_config = {"configurable": {"thread_id": str(uuid.uuid4())}}
         interrupted = False

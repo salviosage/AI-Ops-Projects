@@ -269,7 +269,9 @@ class ToolGuardrails(AgentMiddleware):
     to work around the block.
     """
 
-    def wrap_tool_call(self, request, handler: Callable) -> Any:
+    def _precheck(self, request) -> ToolMessage | None:
+        """Access checks that run before the tool executes. Returns a blocked
+        ToolMessage to short-circuit the call, or None to let it proceed."""
         tool_name: str = request.tool_call["name"]
         tool_call_id: str = request.tool_call["id"]
         ctx: UserContext = request.runtime.context
@@ -302,10 +304,10 @@ class ToolGuardrails(AgentMiddleware):
                 "region_access",
                 f"Access denied. You are not licensed for the '{requested_region}' region.",
             )
+        return None
 
-        result = handler(request)
-
-        # sensitive_field_read: strip sensitive values from all tool outputs.
+    def _postprocess(self, result: Any) -> Any:
+        """sensitive_field_read: strip sensitive values from tool outputs."""
         if isinstance(result, ToolMessage) and isinstance(result.content, str):
             cleaned, redacted = _redact_sensitive_fields(result.content)
             if redacted:
@@ -318,8 +320,22 @@ class ToolGuardrails(AgentMiddleware):
                     name=result.name,
                     tool_call_id=result.tool_call_id,
                 )
-
         return result
+
+    def wrap_tool_call(self, request, handler: Callable) -> Any:
+        blocked = self._precheck(request)
+        if blocked is not None:
+            return blocked
+        return self._postprocess(handler(request))
+
+    async def awrap_tool_call(self, request, handler: Callable) -> Any:
+        # Async twin — required because RealThor drives the agent with ainvoke
+        # (its data tools are served over MCP and are async). Same access checks
+        # and redaction; only the handler call is awaited.
+        blocked = self._precheck(request)
+        if blocked is not None:
+            return blocked
+        return self._postprocess(await handler(request))
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
