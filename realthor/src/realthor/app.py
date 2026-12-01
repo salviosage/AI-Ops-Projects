@@ -1,6 +1,5 @@
 import json
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,12 +10,11 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from realthor import auth, sessions
-from realthor.agents import build_main_agent
 from realthor.config import load_config, resolve_paths
-from realthor.context import GUEST_CONTEXT, resolve_user, thread_id_for, trace_metadata
+from realthor.context import thread_id_for, trace_metadata
 from realthor.monitor import RunRecord, compute_metrics, generate_report, load_run_records
 from realthor.replay import build_checkpointer, format_report, reconstruct_context
-from realthor.tracing import build_tracer, flush_tracer
+from realthor.tracing import flush_tracer
 
 load_dotenv()
 
@@ -34,25 +32,6 @@ def ensure_db(cfg: dict) -> None:
         sessions.seed_users_from_csv(
             app_db, cfg["paths"]["users_data"], auth.hash_password(auth.DEV_PASSWORD)
         )
-
-
-def authenticate_or_exit(cfg: dict, user_id: str, password: str):
-    """Resolve identity for a headless subcommand.
-
-    No ``user_id`` → guest mode (maximum restriction). A ``user_id`` must be
-    backed by a matching ``--password``: identity is a proven credential now, not
-    a bare flag, so the same rule holds locally and in CI.
-    """
-    if not user_id:
-        return GUEST_CONTEXT
-    if not password:
-        raise click.ClickException(
-            f"Authentication required: pass --password for --user {user_id}."
-        )
-    ctx = auth.authenticate(cfg["paths"]["app_db"], user_id, password)
-    if ctx is None:
-        raise click.ClickException(f"Authentication failed for user {user_id}.")
-    return ctx
 
 
 def _extract_token_usage(callback: UsageMetadataCallbackHandler, model_name: str) -> tuple:
@@ -126,7 +105,7 @@ def _log_run(cfg: dict, record: RunRecord) -> None:
         f.write(json.dumps(record.__dict__) + "\n")
 
 
-def run_agent_turn(
+async def arun_agent_turn(
     cfg: dict,
     agent,
     user_ctx,
@@ -139,16 +118,18 @@ def run_agent_turn(
 ):
     """Invoke the agent for one turn, keyed to (identity, session).
 
-    The checkpointer thread is ``thread_id_for(user, session)`` — state resumes
-    for the same identity+session and is isolated from every other. When tracing
-    is on, the trace is attributed with the user and session ids (and tagged by
-    command) so runs group by identity in Langfuse.
+    Async because RealThor's data tools are served over MCP (async tools), so the
+    agent is driven with ``ainvoke``. The checkpointer thread is
+    ``thread_id_for(user, session)`` — state resumes for the same identity+session
+    and is isolated from every other. When tracing is on, the trace is attributed
+    with the user and session ids (and tagged by command) so runs group by
+    identity in Langfuse.
 
     HITL: if a tool call needs approval the agent interrupts. A decision comes
-    from ``approval`` (headless ``--approval``) or, when that is None, from
-    ``approval_resolver(action)`` (the interactive app prompts the operator).
-    With a decision the run resumes in the same invocation, so no interrupt is
-    left dangling. Logs the run and returns ``(result, output_text, hitl_decision)``.
+    from ``approval`` or, when that is None, from ``approval_resolver(action)``
+    (the interactive app prompts the operator). With a decision the run resumes in
+    the same invocation, so no interrupt is left dangling. Logs the run and
+    returns ``(result, output_text, hitl_decision)``.
     """
     thread_id = thread_id_for(user_ctx.user_id or "", session_id)
     config = {"configurable": {"thread_id": thread_id}}
@@ -168,7 +149,7 @@ def run_agent_turn(
     hitl_decision = "none"
 
     try:
-        result = agent.invoke(
+        result = await agent.ainvoke(
             {"messages": [HumanMessage(message)]},
             config={**config, "callbacks": callbacks, **trace_meta},
             context=user_ctx,
@@ -188,7 +169,7 @@ def run_agent_turn(
                 output_text = "This action requires operator approval."
                 click.echo("\n" + output_text)
             else:
-                result = agent.invoke(
+                result = await agent.ainvoke(
                     Command(resume={"decisions": [{"type": decision}]}),
                     config={**config, "callbacks": callbacks, **trace_meta},
                     context=user_ctx,
@@ -233,7 +214,9 @@ def app(ctx, config_path):
     """RealThor — Listing Supply Intelligence.
 
     Run with no subcommand to start the interactive application (login + session
-    menu). The subcommands below are the headless surface for scripting and CI.
+    menu) — the only way to talk to the agent. Its market-data tools are served
+    by the separate MCP data service (start it with ``uv run proptech-mcp serve``). The
+    subcommands below are read-only ops utilities (monitoring + replay).
     """
     if ctx.invoked_subcommand is None:
         # Lazy import avoids a circular dependency (interactive imports helpers here).
@@ -241,87 +224,86 @@ def app(ctx, config_path):
 
         run_interactive(config_path)
 
+# @app.command()
+# @click.option("--region", required=True, help="Ciudaty region (west, north, south, east, center)")
+# @click.option("--property-type", "property_type", required=True, help="apartment, house, or studio")
+# @click.option("--bedrooms", required=True, type=int, help="Number of bedrooms")
+# @click.option("--user", "user_id", default="", help="Authenticated user id")
+# @click.option("--password", default="", help="Password for --user (headless auth)")
+# @click.option(
+#     "--trace/--no-trace",
+#     default=None,
+#     help="Emit a Langfuse trace for this run (overrides config.tracing.enabled).",
+# )
+# @click.option("--config", "config_path", default="config.yaml", show_default=True)
+# def analyze(region, property_type, bedrooms, user_id, password, trace, config_path):
+#     """Analyze listing priority for one region/property profile (headless)."""
+#     click.echo("Loading agent...")
+#     cfg = resolve_paths(load_config(config_path), config_path)
+#     ensure_db(cfg)
+#     if trace is not None:
+#         cfg = {**cfg, "tracing": {**cfg.get("tracing", {}), "enabled": trace}}
+#     user_ctx = authenticate_or_exit(cfg, user_id, password)
+#     click.echo(f"Identity: {user_ctx.user_id or 'guest'} ({user_ctx.role})")
 
-@app.command()
-@click.option("--region", required=True, help="Ciudaty region (west, north, south, east, center)")
-@click.option("--property-type", "property_type", required=True, help="apartment, house, or studio")
-@click.option("--bedrooms", required=True, type=int, help="Number of bedrooms")
-@click.option("--user", "user_id", default="", help="Authenticated user id")
-@click.option("--password", default="", help="Password for --user (headless auth)")
-@click.option(
-    "--trace/--no-trace",
-    default=None,
-    help="Emit a Langfuse trace for this run (overrides config.tracing.enabled).",
-)
-@click.option("--config", "config_path", default="config.yaml", show_default=True)
-def analyze(region, property_type, bedrooms, user_id, password, trace, config_path):
-    """Analyze listing priority for one region/property profile (headless)."""
-    click.echo("Loading agent...")
-    cfg = resolve_paths(load_config(config_path), config_path)
-    ensure_db(cfg)
-    if trace is not None:
-        cfg = {**cfg, "tracing": {**cfg.get("tracing", {}), "enabled": trace}}
-    user_ctx = authenticate_or_exit(cfg, user_id, password)
-    click.echo(f"Identity: {user_ctx.user_id or 'guest'} ({user_ctx.role})")
-
-    checkpointer = build_checkpointer(cfg)
-    agent = build_main_agent(cfg, checkpointer=checkpointer)
-    tracer = build_tracer(cfg)
-    # A headless one-shot is an ephemeral session: unique id, keyed per run.
-    session_id = str(uuid.uuid4())
-    question = (
-        f"What's the listing priority for {bedrooms}-bedroom "
-        f"{property_type} in the {region} region?"
-    )
-    click.echo("Analyzing...")
-    _, output_text, _ = run_agent_turn(
-        cfg, agent, user_ctx, session_id, question, "analyze", tracer
-    )
-    click.echo(output_text)
-    if tracer:
-        click.echo("Trace sent to Langfuse — open your project to inspect the run.")
+#     checkpointer = build_checkpointer(cfg)
+#     agent = build_main_agent(cfg, checkpointer=checkpointer)
+#     tracer = build_tracer(cfg)
+#     # A headless one-shot is an ephemeral session: unique id, keyed per run.
+#     session_id = str(uuid.uuid4())
+#     question = (
+#         f"What's the listing priority for {bedrooms}-bedroom "
+#         f"{property_type} in the {region} region?"
+#     )
+#     click.echo("Analyzing...")
+#     _, output_text, _ = run_agent_turn(
+#         cfg, agent, user_ctx, session_id, question, "analyze", tracer
+#     )
+#     click.echo(output_text)
+#     if tracer:
+#         click.echo("Trace sent to Langfuse — open your project to inspect the run.")
 
 
-@app.command()
-@click.option("--user", "-u", "user_id", default="", help="Authenticated user id")
-@click.option("--password", default="", help="Password for --user (headless auth)")
-@click.option("--message", "-m", required=True, help="Free-text message to send to the agent")
-@click.option(
-    "--approval",
-    type=click.Choice(["approve", "reject"]),
-    default=None,
-    help="Pre-authorize (approve) or deny (reject) any pending HITL action.",
-)
-@click.option(
-    "--trace/--no-trace",
-    default=None,
-    help="Emit a Langfuse trace for this run (overrides config.tracing.enabled).",
-)
-@click.option("--config", "config_path", default="config.yaml", show_default=True)
-def chat(user_id, password, message, approval, trace, config_path):
-    """Send a free-text message to the agent (headless; all guardrails + HITL active)."""
-    click.echo("Loading agent...")
-    cfg = resolve_paths(load_config(config_path), config_path)
-    ensure_db(cfg)
-    if trace is not None:
-        cfg = {**cfg, "tracing": {**cfg.get("tracing", {}), "enabled": trace}}
-    user_ctx = authenticate_or_exit(cfg, user_id, password)
-    click.echo(f"Identity: {user_ctx.user_id or 'guest'} ({user_ctx.role})")
+# @app.command()
+# @click.option("--user", "-u", "user_id", default="", help="Authenticated user id")
+# @click.option("--password", default="", help="Password for --user (headless auth)")
+# @click.option("--message", "-m", required=True, help="Free-text message to send to the agent")
+# @click.option(
+#     "--approval",
+#     type=click.Choice(["approve", "reject"]),
+#     default=None,
+#     help="Pre-authorize (approve) or deny (reject) any pending HITL action.",
+# )
+# @click.option(
+#     "--trace/--no-trace",
+#     default=None,
+#     help="Emit a Langfuse trace for this run (overrides config.tracing.enabled).",
+# )
+# @click.option("--config", "config_path", default="config.yaml", show_default=True)
+# def chat(user_id, password, message, approval, trace, config_path):
+#     """Send a free-text message to the agent (headless; all guardrails + HITL active)."""
+#     click.echo("Loading agent...")
+#     cfg = resolve_paths(load_config(config_path), config_path)
+#     ensure_db(cfg)
+#     if trace is not None:
+#         cfg = {**cfg, "tracing": {**cfg.get("tracing", {}), "enabled": trace}}
+#     user_ctx = authenticate_or_exit(cfg, user_id, password)
+#     click.echo(f"Identity: {user_ctx.user_id or 'guest'} ({user_ctx.role})")
 
-    checkpointer = build_checkpointer(cfg)
-    agent = build_main_agent(cfg, checkpointer=checkpointer)
-    tracer = build_tracer(cfg)
-    session_id = str(uuid.uuid4())
-    click.echo("Analyzing...")
-    result, output_text, hitl_decision = run_agent_turn(
-        cfg, agent, user_ctx, session_id, message, "chat", tracer, approval=approval
-    )
-    if hitl_decision == "pending":
-        click.echo("Re-run with --approval approve or --approval reject.")
-    else:
-        click.echo(output_text)
-    if tracer:
-        click.echo("Trace sent to Langfuse — open your project to inspect the run.")
+#     checkpointer = build_checkpointer(cfg)
+#     agent = build_main_agent(cfg, checkpointer=checkpointer)
+#     tracer = build_tracer(cfg)
+#     session_id = str(uuid.uuid4())
+#     click.echo("Analyzing...")
+#     result, output_text, hitl_decision = run_agent_turn(
+#         cfg, agent, user_ctx, session_id, message, "chat", tracer, approval=approval
+#     )
+#     if hitl_decision == "pending":
+#         click.echo("Re-run with --approval approve or --approval reject.")
+#     else:
+#         click.echo(output_text)
+#     if tracer:
+#         click.echo("Trace sent to Langfuse — open your project to inspect the run.")
 
 
 @app.command()

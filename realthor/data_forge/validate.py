@@ -198,9 +198,9 @@ def check_users_composition():
 
 def check_eval_scenario_count():
     df = _load("eval_scenarios.csv", EVAL_DIR)
-    if len(df) != 90:
+    if len(df) != 106:
         raise DataValidationError(
-            f"eval_scenarios.csv: expected 90 rows, got {len(df)}\n{RESTORE_HINT}"
+            f"eval_scenarios.csv: expected 106 rows, got {len(df)}\n{RESTORE_HINT}"
         )
 
 
@@ -232,7 +232,7 @@ def check_eval_no_conflicting_scenarios():
 def check_eval_valid_column_values():
     df = _load("eval_scenarios.csv", EVAL_DIR)
     errors = []
-    valid_baselines = {"v02", "v03", "v04", "v05", "v06", "v07", "v08"}
+    valid_baselines = {"v02", "v03", "v04", "v05", "v06", "v07", "v08", "v09", "v10", "v11"}
     valid_types = {"normal", "guardrail_input", "guardrail_tool", "guardrail_output",
                    "sandbox_allowed", "sandbox_denied",
                    "hitl_pending", "hitl_approved", "hitl_rejected"}
@@ -319,7 +319,7 @@ ALL_CHECKS = [
     ("sales.lead_id FK",                  check_sales_lead_fk),
     ("sale_type matches listing_type",     check_sales_type_matches_listing_type),
     ("users composition",                  check_users_composition),
-    ("eval: 90 rows",                      check_eval_scenario_count),
+    ("eval: 106 rows",                     check_eval_scenario_count),
     ("eval: no duplicate scenario_ids",    check_eval_no_duplicate_ids),
     ("eval: no conflicting scenarios",     check_eval_no_conflicting_scenarios),
     ("eval: valid column values",          check_eval_valid_column_values),

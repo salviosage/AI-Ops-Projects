@@ -11,6 +11,7 @@ SCRIPTS = [
     "generate_demand_leads.py",
     "generate_sales.py",
     "generate_scenarios.py",
+    "seed_db.py",  # build realthor.db (users table) from users.csv
 ]
 
 
@@ -27,7 +28,7 @@ def main():
         [sys.executable, data_forge_dir / "validate.py"],
         check=True,
     )
-    print("\nAll 9 datasets + eval_scenarios.csv generated and validated.")
+    print("\nAll 9 datasets + eval_scenarios.csv generated and validated; realthor.db seeded.")
 
 
 if __name__ == "__main__":
