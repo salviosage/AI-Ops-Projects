@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from realthor import interactive, sessions
@@ -36,9 +35,12 @@ class _Interrupt:
 
 class _FakeAgent:
     """Returns canned turns. A message containing 'submit' triggers a HITL
-    interrupt; the Command(resume=...) call returns the completed action."""
+    interrupt; the Command(resume=...) call returns the completed action.
 
-    def invoke(self, payload, config=None, context=None):
+    ``ainvoke`` (async) mirrors the real agent — the turn is driven with
+    ``ainvoke`` now that RealThor's tools are served over MCP (async)."""
+
+    async def ainvoke(self, payload, config=None, context=None):
         if isinstance(payload, Command):
             return {"messages": [_Msg("Channel recommendation submitted.")]}
         text = payload["messages"][-1].content.lower()
@@ -64,12 +66,22 @@ class _FakeTitleModel:
         return _Msg("Test session title")
 
 
+async def _fake_load_mcp_tools(cfg):
+    """No MCP server in tests — the faked agent ignores tools anyway."""
+    return []
+
+
 @pytest.fixture
 def cli(monkeypatch):
     """A CliRunner with the interactive module's heavy deps stubbed out."""
-    monkeypatch.setattr(interactive, "build_main_agent", lambda cfg, checkpointer=None: _FakeAgent())
-    monkeypatch.setattr(interactive, "build_checkpointer", lambda cfg: InMemorySaver())
+    monkeypatch.setattr(
+        interactive, "build_main_agent",
+        lambda cfg, checkpointer=None, mcp_tools=None: _FakeAgent(),
+    )
+    # The fake agent ignores the checkpointer, so the real AsyncSqliteSaver runs
+    # harmlessly against a tmp state.db in the isolated filesystem (offline).
     monkeypatch.setattr(interactive, "build_tracer", lambda cfg: None)
+    monkeypatch.setattr(interactive, "load_mcp_tools", _fake_load_mcp_tools)
     monkeypatch.setattr(interactive, "make_chat_model", lambda cfg: _FakeTitleModel())
     return CliRunner()
 
@@ -77,12 +89,12 @@ def cli(monkeypatch):
 def _write_config() -> str:
     """Write a tmp config (CWD = isolated fs); app_db lives here, users from the real CSV."""
     cfg = {
-        "agent": {"name": "RealThor", "version": "0.10.0-test"},
+        "agent": {"name": "RealThor", "version": "0.11.0-test"},
         "model": {"name": "gpt-4o-mini", "temperature": 0.0},
         "tracing": {"enabled": False},
         "debug": {"state_db": "state.db"},
         "paths": {
-            "prompt": "prompts/system_prompt_v10.md",  # basename only used (agent is faked)
+            "prompt": "prompts/system_prompt_v11.md",  # basename only used (agent is faked)
             "app_db": "realthor.db",
             "users_data": REAL_USERS_CSV,  # absolute → survives resolve_paths
         },

@@ -1,6 +1,6 @@
 agent:
   name: RealThor
-  version: "0.10.0"
+  version: "0.11.0"
 
 model:
   name: gpt-4o-mini
@@ -18,8 +18,19 @@ debug:
 tracing:
   enabled: true
 
+mcp:
+  # RealThor's market-data tools are served by the MCP data service (the `mcp/`
+  # project). Start it with `uv run proptech-mcp serve`, then launch RealThor.
+  transport: streamable-http
+  url: http://localhost:8000/mcp
+  # stdio alternative — the client launches the sibling server as a subprocess
+  # (no port, self-contained). Uncomment to use instead of the URL above.
+  # transport: stdio
+  # command: uv
+  # args: ["--directory", "../mcp", "run", "proptech-mcp", "serve", "--transport", "stdio"]
+
 paths:
-  prompt: prompts/system_prompt_v10.md
+  prompt: prompts/system_prompt_v11.md
   app_db: realthor.db     # application state — users + sessions
   analyst_prompt: prompts/analyst_prompt.md
   demand_data: data/demand_signals.csv
