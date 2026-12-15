@@ -37,12 +37,17 @@ _env = Environment(
 
 
 # TODO(m03-ex1): thread user_tier through render_system_prompt
-def render_system_prompt(sources: list[Source], user_tier: str = "standard") -> str:
+def render_system_prompt(
+    sources: list[Source], user_tier: str = "standard"
+) -> str:
     """Render ``docbot_system.j2`` with retrieved chunks as context.
 
     Args:
-        sources: List of retrieved chunks (from ``store.query``).
-        user_tier: The tier of the user (e.g., "standard" or "premium").
+        sources:   List of retrieved chunks (from ``store.query``).
+        user_tier: Tier of the calling user. Set to ``"premium"`` to
+                   inject the mailing-list pointer added in Exercise 1.
+                   Defaults to ``"standard"`` so existing callers keep
+                   working without modification.
 
     Returns:
         The fully-rendered system prompt string.
