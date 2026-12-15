@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     enable_output_guard: bool = True
 
     # TODO(m03-ex2): add prompt_env setting for env-aware loader
+    # Selects ``prompts/<prompt_env>/`` for the env-aware loader.
+    # Defaults to ``"prod"`` so accidental promotion of dev behavior to
+    # production is a typed failure rather than a silent one.
+    prompt_env: Literal["dev", "prod"] = "prod"
 
 
 settings = Settings()
