@@ -37,18 +37,19 @@ _env = Environment(
 
 
 # TODO(m03-ex1): thread user_tier through render_system_prompt
-def render_system_prompt(sources: list[Source]) -> str:
+def render_system_prompt(sources: list[Source], user_tier: str = "standard") -> str:
     """Render ``docbot_system.j2`` with retrieved chunks as context.
 
     Args:
         sources: List of retrieved chunks (from ``store.query``).
+        user_tier: The tier of the user (e.g., "standard" or "premium").
 
     Returns:
         The fully-rendered system prompt string.
     """
     template = _env.get_template("docbot_system.j2")
     contexts = "\n\n---\n\n".join(s.chunk_text for s in sources)
-    return template.render(contexts=contexts)
+    return template.render(contexts=contexts, user_tier=user_tier)
 
 
 def generate(
