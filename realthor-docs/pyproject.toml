@@ -19,14 +19,16 @@ dependencies = [
     "chromadb>=0.5,<1",
     # onnxruntime<1.19 was built against NumPy 1.x and crashes on `import chromadb`.
     "onnxruntime>=1.19",
-    # chromadb 0.6.x calls posthog.capture() positionally; posthog>=6 broke that.
+    # Pin chromadb's telemetry dep: chromadb 0.6.x calls posthog.capture()
+    # positionally, but posthog>=6 made those args keyword-only, so every
+    # telemetry send raises TypeError. posthog<6 keeps the call valid.
     "posthog>=2.4.0,<6",
-    # OpenAI client + token accounting — Module 03 + Module 13 (course tested on 1.x)
-    "openai>=1.30,<2",
+    # OpenAI client + token accounting — Module 03 + Module 13
+    "openai>=1.30,<2",  # course code is tested on the 1.x SDK
     "tiktoken>=0.7,<1",
     # Templating — Module 03 uses src/generator.py + prompts/
     "jinja2>=3.1,<4",
-    # RST parsing for doc/*.rst
+    # RST parsing for scikit-learn doc/*.rst
     "docutils>=0.21,<1",
     # Evaluation — Module 11
     "ragas==0.4.3",
@@ -34,7 +36,9 @@ dependencies = [
     # ragas 0.4.3 imports langchain_community.chat_models.vertexai, removed in 0.4.2.
     "langchain-community<0.4.2",
     # Tracing — Module 09
-    # Phoenix 14+ conflicts with llm-guard via cryptography; Phoenix 13 needs evals<3.
+    # Phoenix 14+ conflicts with llm-guard via cryptography (>=45 vs <44.1).
+    # Phoenix 13.21 needs the old phoenix.evals.models layout, which exists
+    # only in arize-phoenix-evals<3 — pin both together. Mirrors capstone.
     "arize-phoenix>=13.21,<14",
     "arize-phoenix-evals>=0.20,<3",
     "arize-phoenix-otel>=0.16,<1",
@@ -42,16 +46,18 @@ dependencies = [
     "pytz>=2026.1",
     # Guardrails — Module 20
     "llm-guard>=0.3,<1",
+    # spaCy English NER model — Presidio (which llm-guard's Anonymize
+    # wraps) uses spaCy as its tokenization / sentence-segmentation
+    # backbone, regardless of which transformer recognizer is configured.
+    # Declared as a URL-pinned wheel so `uv sync` keeps it in the
+    # lockfile instead of pruning it as extraneous.
     "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
     # File-watcher for RAGOps demo — Module 24
     "watchdog>=4.0,<7",
-    # A/B refusal-rate harness — Module 03
-    "requests>=2.31,<3",
+    # Chi-square A/B analysis — scripts/ab_analyze.py
     "scipy>=1.13,<2",
-    # Local embedder swap — Module 05 (scripts/embed_with_st.py)
+    # Local embedder swap — Module 05 Exercise — scripts/embed_with_st.py
     "sentence-transformers>=3,<5",
-    # OpenAI retry wrapper — Module 18
-    "tenacity>=8.5,<10",
 ]
 
 [dependency-groups]
@@ -63,6 +69,7 @@ dev = [
 
 [tool.uv]
 # `src/` is imported as a plain package via PYTHONPATH, not installed/built.
+# NOTE: do not add `managed = false` — it makes `uv sync` / `make setup` refuse to run.
 package = false
 # Transitive pins: strawberry-graphql (via Phoenix) breaks on graphql-core 3.3.
 constraint-dependencies = ["graphql-core<3.3"]

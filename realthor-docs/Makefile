@@ -1,4 +1,4 @@
-.PHONY: help setup clean serve serve-proxy load-data seed-difficulty smoke-gate show-traces seed-traces seed-cost-log cost-dashboard eval eval-topk-sweep watch migrate-blue-green ab-analyze test verify
+.PHONY: help setup clean serve serve-proxy load-data seed-difficulty smoke-gate show-traces seed-traces seed-cost-log cost-dashboard eval eval-topk-sweep watch migrate-blue-green ab-analyze test verify consistency-check
 
 # Make `src` importable for scripts run via `uv run python scripts/...`.
 # (Pytest gets this from `pythonpath = ["."]` in pyproject.toml; scripts don't.)
@@ -8,7 +8,7 @@ export PYTHONPATH := .
 # (created/updated from pyproject.toml + uv.lock by `make setup` / `uv sync`).
 
 # Cap RAGAS executor concurrency (filled in by Module 11 — placeholder here
-# so the variable exists at scaffold time).
+# so the variable exists at scaffold time and consistency-check passes).
 EVAL_MAX_WORKERS ?= 1
 
 help: ## Show available commands

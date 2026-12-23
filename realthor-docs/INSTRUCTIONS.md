@@ -1,385 +1,315 @@
-# Module 03 — Implement a Prompt Versioning System with Git and Jinja2
+# Module 05 — Configure a Vector Database with Chroma and sentence-transformers
 
-## Setup (read first)
+## Setup
 
-This starter is the RealthorDocs RAG application with every operational feature wired end-to-end: prompt rendering, vector retrieval, the RAG query pipeline, Phoenix tracing, RAGAS evaluation, cost monitoring, semantic caching, the FastAPI gateway, guardrails, A/B testing, RAGOps watcher, and latency optimizations. The codebase is the same one every later module builds on, so anything you do here can be exercised against a running system. A few of those subsystems belong to later modules, so `.env` ships them switched off for now to keep the focus on prompt versioning. Those are semantic caching, the output guardrail, and Phoenix tracing. You turn each on when you reach its module.
-
-In this module you will add three things on top of that codebase: a `user_tier` Jinja conditional in `prompts/docbot_system.j2` (Exercise 1), an environment-aware prompt loader at `src/prompts/loader.py` that switches between `prompts/dev/` and `prompts/prod/` via the `PROMPT_ENV` setting (Exercise 2), and a small A/B-test harness at `scripts/ab_refusal.py` that compares refusal rates between two prompt branches with a chi-squared significance check (Exercise 3).
-
-Run `make setup` to verify your environment has everything it needs, then `make load-data` once to populate the Chroma vector store. Open a second terminal and run `make serve` to start the FastAPI server on `localhost:8080`. Exercise 3's harness and the demo's curl commands both target it. Then follow the demo walkthrough first, then the three exercises in order; each exercise has a self-verifiable acceptance criterion.
+This starter is the RealthorDocs RAG app with the prompt loader, vector DB layer (chunker, embedder, store), RAG pipeline, tracing, evaluation harness, cost monitoring, semantic caching, gateway, guardrails, A/B testing, RAGOps, and latency optimization already wired. In this module you'll walk the three vector-DB files end-to-end (`src/chunker.py`, `src/embedder.py`, `src/store.py`), then in the exercises you'll bring up the Chroma collection from scratch, measure recall@5 against a twelve-question subset of the golden set, and swap the embedder from OpenAI's `text-embedding-3-small` to local `sentence-transformers/all-MiniLM-L6-v2` to feel the cost-vs-quality trade. Run `make setup && make load-data` from this starter's root to bring up the corpus, then follow the demo walkthrough below and the exercise tasks after the `---` separator.
 
 ---
 
 > The recorded demo walks through this codebase; the exercises below build on it.
 
-# Module 03 — Exercise: Build the Prompt Versioning Workflow
+# Module 05 — Exercises: Operate the RealthorDocs Vector Store
 
-The demo showed the RealthorDocs starter's prompt template, built `src/generator.py` from a stub, and walked through switching versions via Git. These exercises move you from "watched it work" to "shipped it yourself." Three exercises, increasing in scope: extend the template with a new variable and a conditional, build an environment-aware loader that selects the right template at runtime, and run a real A/B test with a quality metric and a significance check. Each one has an acceptance criterion you can verify without grading help, and each one ends in a small piece of working code you will reuse in later modules. The order matters — exercise 2 builds on the template you extend in exercise 1, and exercise 3 assumes the loader pattern from exercise 2.
+Three exercises. The first builds the collection from scratch and verifies its contents — the kind of one-time bring-up you do when joining an existing RAG project. The second runs a real recall@5 measurement against the golden set so you have a number to argue from when someone asks "is retrieval working?" The third swaps the embedder for a local sentence-transformers model and shows what the cost-and-quality trade actually looks like at this corpus size. Run them in order from the starter root.
 
-Plan for roughly twenty minutes total, weighted toward exercise 3 where the moving parts are real. The first two exercises are deliberately tight so you have time to actually read your A/B output and reason about it.
+## Exercise 1 — Build and verify the collection
 
-## Setup
+Goal: starting from an empty `data/chroma/` directory, run the full ingestion pipeline, confirm Chroma holds the expected number of chunks, and inspect what one chunk looks like end-to-end.
 
-You should have everything from the demo: the RealthorDocs starter cloned, `make setup` complete, `make load-data` run, `.env` configured with `OPENAI_API_KEY` (and `OPENAI_BASE_URL` if you are on Vocareum — Vocareum keys start with `voc-` and point at `https://openai.vocareum.com/v1`). If the demo's curl-to-the-running-server worked, you are set. If not, fix that before continuing; the exercises all assume a working end-to-end query path.
+### Steps
 
-A second terminal running `make serve` is convenient. Exercise 3 needs the server actively responding. Exercises 1 and 2 only touch tests and can run without the server, but you may as well leave it up.
-
-Each exercise is self-contained but they build on each other. Do them in order. If you bail out partway through one exercise, commit what you have on the branch so the next exercise starts from a known state — that is the discipline the concept module argued for, and it is the discipline these exercises practice.
-
-## Exercise 1 — Extend the system template
-
-The starter's `prompts/docbot_system.j2` takes one variable, `contexts`. Your job: add a second variable, `user_tier`, that conditionally injects a sentence pointing premium-tier users at the maintainer mailing list for help with questions the bot cannot answer from the docs. This is the simplest possible template change — one new variable, one Jinja conditional — and it forces you to touch the three places a template change actually lives: the template file itself, the calling code, and a test. In a real codebase you would also touch the request schema and the upstream caller, but for this exercise we keep the surface small.
-
-The why behind the exercise: every nontrivial prompt change introduces a new variable that the application has to thread through. Forgetting to wire it through somewhere is the most common silent failure in prompt ops — the template renders, the test passes, and the variable is just always the default value because nothing ever set it. The discipline this exercise teaches is to add the variable at every layer at the same time, in one commit.
-
-### What to do
-
-1. Create a branch:
+1. Clear the existing Chroma collection so you watch the build from zero. From the starter root:
 
    ```
-   git checkout -b ex1-user-tier
+   rm -rf data/chroma
    ```
 
-2. Edit `prompts/docbot_system.j2`. After the existing instruction 7 ("Format for readability"), add a Jinja conditional block:
+   You are not deleting the embedding cache (`data/embedding_cache.jsonl`) — that file is keyed by SHA-256 of chunk text, so a rebuild reuses the cached vectors and avoids re-billing OpenAI. The cold-build time you observe on this run measures parse + index + upsert; embedding itself is essentially free against the cache.
 
-   ```jinja
-   {% if user_tier == "premium" %}
-   8. **Premium-tier note.** If the question cannot be answered from the provided documentation excerpts, mention that the scikit-learn-help mailing list (https://mail.python.org/mailman/listinfo/scikit-learn) is the canonical place to ask for help on undocumented behavior.
-   {% endif %}
+2. Run the load:
+
+   ```
+   make load-data
    ```
 
-3. Update `src/generator.py`'s `render_system_prompt` function to accept and pass `user_tier`. The function currently renders with just `contexts=contexts`; change the signature to `render_system_prompt(sources: list[Source], user_tier: str = "standard") -> str` and pass `user_tier=user_tier` through to `template.render()`. Defaulting to `"standard"` keeps existing callers working.
+   Read the printed timings. You should see four lines: a clone-or-checkout step (~1 second once cached locally), a parse step (~10 seconds across the RST tree), an embed step (~3–5 seconds with cache hits, ~30 seconds cold), and an upsert step (under 1 second for ~750 chunks). The final summary line ends with `done — N chunks upserted, total Ms`. Note the chunk count — you will check it against the collection in step 3.
 
-4. Write a unit test that confirms the template renders correctly for both tiers. Create `tests/test_prompt_tier.py`:
+3. Verify the collection size matches:
 
-   ```python
-   from src.generator import render_system_prompt
-   from src.models import Source
-
-   def _src(text: str) -> Source:
-       return Source(doc_id="d", chunk_text=text, similarity_score=0.9)
-
-   def test_premium_tier_includes_mailing_list():
-       out = render_system_prompt(
-           [_src("LogisticRegression default penalty is l2.")],
-           user_tier="premium",
-       )
-       assert "scikit-learn-help" in out or "mailman" in out
-
-   def test_standard_tier_omits_mailing_list():
-       out = render_system_prompt(
-           [_src("LogisticRegression default penalty is l2.")],
-           user_tier="standard",
-       )
-       assert "scikit-learn-help" not in out
-       assert "mailman" not in out
    ```
+   uv run python -c "from src import store; print(store.get_collection().count())"
+   ```
+
+   The number should match the `chunks upserted` line from `make load-data` exactly. If it is smaller, a previous `make load-data` ran against a different `chroma_path` and the count you are reading is from a stale collection; check `settings.chroma_path` against your `.env`. If it is larger, you also ran `make seed-difficulty` previously, which adds eight deliberately-confusing chunks for retrieval-quality work — that is a feature, not a bug, and we will see those chunks in Exercise 2.
+
+4. Inspect one chunk in detail. Chroma's `peek` returns a small sample with embeddings, documents, and metadatas attached:
+
+   ```
+   uv run python -c "
+   from src import store
+   sample = store.get_collection().peek(limit=1)
+   print('id:', sample['ids'][0])
+   print('text (first 200 chars):', sample['documents'][0][:200])
+   print('metadata keys:', list(sample['metadatas'][0].keys()))
+   print('embedding dim:', len(sample['embeddings'][0]))
+   "
+   ```
+
+   The embedding dim must be `1536` — that is the dimensionality of `text-embedding-3-small`, locked at `constants.EMBEDDING_DIM`. The metadata keys should include `source_path`, `section_title`, `section_path`, `url`, `has_code`, `code_languages`, `xrefs`, and `scikit_learn_sha`; the list-typed fields (`code_languages`, `xrefs`) are JSON-serialised because Chroma metadata columns are scalar-only.
+
+### What the build actually did
+
+Read the printed timings as a five-stage pipeline, because each stage has a different failure profile and that is what makes operating a vector store sometimes surprising.
+
+The clone-or-checkout step is the only one that talks to the public internet on a warm run, and it talks to GitHub, not to OpenAI — so it can succeed even when your `OPENAI_API_KEY` is wrong. A common bring-up failure is "clone succeeded, parse succeeded, embed failed at request one" because the key was never set; the embed stage is the first one that hits the OpenAI API. If the embed stage fails immediately with a 401, fix `.env` and re-run; the clone is cached and parse is fast, so the second run is essentially the embed-and-upsert path alone.
+
+The parse step is the longest stage on a warm cache. RST parsing through docutils is single-threaded Python doing a lot of small allocations, and ten seconds across the full scikit-learn docs tree is the floor on this Workspace shape. The parse step also drops sections under 50 tokens — if your final chunk count is noticeably lower than the documented ~750, your token threshold or the doc-subdir list (`DOC_SUBDIRS` in `src/corpus.py`) changed.
+
+The embed step is the one with the bill attached. The output line "embedded N new + reused M cached" tells you exactly how many API calls fired and how many were cache hits. On a first build, N is the chunk count and M is zero; on every subsequent build against the same corpus, N is zero and M is the chunk count, so the API bill goes to zero. The cache file is plaintext JSONL and small — about 50 MB for the full 750-chunk corpus — and it lives in the same directory as Chroma's storage so a single `rm -rf data/` cleans everything.
+
+The upsert step is fast because Chroma's HNSW index appends incrementally; the only time you would see this stage slow down is when the corpus crosses ~100,000 chunks, where index rebuild costs start to matter. We are three orders of magnitude below that for RealthorDocs, so it does not surface here.
+
+The write-version step touches `data/CORPUS_VERSION` — a four-line text file that records the scikit-learn tag, the resolved git SHA, the ingest timestamp, and the chunk count. A RAGOps workflow reads this file to detect when the corpus has changed and a blue/green index swap is warranted.
+
+### Where Chroma stores what
+
+`data/chroma/` is a tree of small SQLite databases plus a binary HNSW index file. `peek(limit=1)` is hitting both: SQLite holds the document text and metadata, the binary file holds the vectors. The two are coupled by an internal sequence id, which is why deleting `data/chroma/` cleanly resets the collection (no orphan-file state to recover from). For exploration in a notebook, `collection.get()` returns the full document and metadata for a given id without doing a similarity search — useful for inspecting a single chunk by its `doc_id` without burning an embedding call.
 
 ### Acceptance criterion
 
-`uv run pytest tests/test_prompt_tier.py -q` passes both tests. Commit your changes on the `ex1-user-tier` branch. Bonus self-check: render the template manually in a REPL and eyeball both outputs; a passing test that produces visually broken output usually means the test was checking for the wrong substring.
+`store.get_collection().count()` returns the same number `make load-data` printed (~747 if you skipped seed-difficulty, ~755 if you ran it), and a `peek(limit=1)` returns one chunk with a 1536-dimensional embedding and the metadata key set above.
 
-### Hints
+### Common failure
 
-<details>
-<summary>If the test fails on a <code>TypeError: render_system_prompt() got an unexpected keyword argument</code></summary>
+A `make load-data` that completes in under one second on a "cold" cache usually means the script picked up a pre-existing `data/chroma/` — `rm -rf data/chroma` is the bring-up step you skipped. Delete the directory and re-run.
 
-You changed the template but not the Python function signature. Open `src/generator.py`, add `user_tier: str = "standard"` to the function parameters, and pass it through in the `.render()` call.
-</details>
+## Exercise 2 — Measure recall@5 on a 12-question golden subset
 
-<details>
-<summary>If both tests pass but the premium output looks malformed (extra blank lines, weird indentation)</summary>
+Goal: run the filled embedder + store against twelve real questions from the golden set, report a per-question hit table, and discuss what the numbers mean for downstream evaluation.
 
-Jinja preserves whitespace from the template literally. If you indented the `{% if %}` block, the leading whitespace shows up in the rendered output. Either un-indent the block in the `.j2` file or use Jinja's whitespace control: `{%- if user_tier == "premium" -%}` strips surrounding whitespace.
-</details>
+### Why a 12-question subset
 
-<details>
-<summary>If the import in the test file fails</summary>
+The full golden set is thirty questions across six query types: factual (12), procedural (6), conceptual (5), comparative (3), edge_case (2), and off_topic (2). For a retrieval-only measurement the last two buckets are misleading — edge-case questions ("Which classifier is the best one?") have ambiguous expected answers, and off-topic questions ("What's the weather in Paris today?") test the *refusal* pathway, not retrieval. They belong in the generator and guardrails evaluations, not here. The twelve-question subset below is five factual, three procedural, two conceptual, and two comparative — heavy on the buckets where a "right answer" is unambiguous enough to score.
 
-The test runner needs `src` on the Python path. The starter's `pyproject.toml` already configures this with `pythonpath = ["."]` under `[tool.pytest.ini_options]`. Run pytest from this starter's root directory, not from `tests/`.
-</details>
+### Steps
 
-## Exercise 2 — Environment-aware prompt loader
-
-Now build the piece the concept module called out as the runtime half of versioning: a loader that picks a different template directory based on an environment variable. Production reads `prompts/prod/`; development reads `prompts/dev/`. One application, two configs.
-
-This is the same pattern the starter uses for `OPENAI_BASE_URL` — read an environment value into a settings object, branch behavior on it without putting conditionals in every call site. The payoff is that the rest of the application code remains environment-agnostic. The cost is one new abstraction layer, which is worth it the first time you want to A/B-test a prompt in staging without redeploying production.
-
-### What to do
-
-1. Create a new branch from `main`:
-
-   ```
-   git checkout main
-   git checkout -b ex2-env-loader
-   ```
-
-2. Create two subdirectories under `prompts/`:
-
-   ```
-   mkdir prompts/prod prompts/dev
-   cp prompts/docbot_system.j2 prompts/prod/docbot_system.j2
-   cp prompts/docbot_system.j2 prompts/dev/docbot_system.j2
-   ```
-
-3. Edit `prompts/dev/docbot_system.j2`. Add a verbose debugging suffix at the end:
-
-   ```
-   ## Debug mode
-   This response was generated under the dev prompt. Wrap your answer with [DEV] and [/DEV] markers so we can see which template handled the request.
-   ```
-
-   Leave `prompts/prod/docbot_system.j2` unchanged.
-
-4. Write a loader function. Create `src/prompts/loader.py`:
+1. Write `scripts/recall_at_5.py` (create the file under the starter's `scripts/`):
 
    ```python
-   """Environment-aware prompt loader.
-
-   Reads PROMPT_ENV from the environment (defaults to "prod") and
-   returns a Jinja2 Environment rooted at prompts/<env>/.
-   """
-   import os
+   """Recall@5 against a balanced subset of the golden set."""
+   import csv, time
    from pathlib import Path
-   from jinja2 import Environment, FileSystemLoader
+   from src import embedder, store
 
-   _REPO_ROOT = Path(__file__).resolve().parents[2]
+   GOLDEN = Path("data/golden_set.csv")
+   SUBSET_SIZE = {"factual": 5, "procedural": 3, "conceptual": 2, "comparative": 2}
 
-   def load_environment(env_name: str | None = None) -> Environment:
-       env_name = env_name or os.environ.get("PROMPT_ENV", "prod")
-       if env_name not in ("dev", "prod"):
-           raise ValueError(f"PROMPT_ENV must be 'dev' or 'prod', got {env_name!r}")
-       prompts_dir = _REPO_ROOT / "prompts" / env_name
-       if not prompts_dir.is_dir():
-           raise FileNotFoundError(f"prompts directory not found: {prompts_dir}")
-       return Environment(
-           loader=FileSystemLoader(prompts_dir),
-           keep_trailing_newline=True,
-           autoescape=False,
-       )
-   ```
+   def hit_any(returned_ids: list[str], expected_prefixes: list[str]) -> bool:
+       return any(r.startswith(p) for r in returned_ids for p in expected_prefixes if p)
 
-   You will need `mkdir -p src/prompts && touch src/prompts/__init__.py` first so the package is importable.
-
-5. Write tests. Create `tests/test_prompt_loader.py`:
-
-   ```python
-   import pytest
-   from src.prompts.loader import load_environment
-
-   def test_default_is_prod(monkeypatch):
-       monkeypatch.delenv("PROMPT_ENV", raising=False)
-       env = load_environment()
-       tmpl = env.get_template("docbot_system.j2").render(contexts="")
-       assert "[DEV]" not in tmpl
-
-   def test_dev_env_loads_dev_template(monkeypatch):
-       monkeypatch.setenv("PROMPT_ENV", "dev")
-       env = load_environment()
-       tmpl = env.get_template("docbot_system.j2").render(contexts="")
-       assert "[DEV]" in tmpl
-
-   def test_explicit_arg_overrides_env(monkeypatch):
-       monkeypatch.setenv("PROMPT_ENV", "dev")
-       env = load_environment("prod")
-       tmpl = env.get_template("docbot_system.j2").render(contexts="")
-       assert "[DEV]" not in tmpl
-
-   def test_invalid_env_raises():
-       with pytest.raises(ValueError):
-           load_environment("staging")
-   ```
-
-### Acceptance criterion
-
-`uv run pytest tests/test_prompt_loader.py -q` passes all four tests. The function correctly switches templates based on `PROMPT_ENV`, defaults to `prod`, accepts an explicit override, and rejects bad inputs. Defaulting to `prod` rather than `dev` is intentional — accidental promotion of dev behavior to production is a category of bug worth defending against at the type level.
-
-### Hints
-
-<details>
-<summary>If the loader can't find the prompts directory</summary>
-
-`parents[2]` in the path resolution counts up from `src/prompts/loader.py`. That should land on this starter's root directory. Print the resolved path to verify: `print(_REPO_ROOT)`. If it lands somewhere unexpected, count the `parents` indices: `parents[0]` is the file's parent dir, `parents[1]` is `src/`, `parents[2]` is the starter root.
-</details>
-
-<details>
-<summary>If you want to mirror the pydantic-settings pattern used elsewhere in the starter</summary>
-
-`src/config.py` adds settings as class attributes on `Settings`. You could add `prompt_env: Literal["dev", "prod"] = "prod"` there, and read `settings.prompt_env` instead of calling `os.environ` directly. That keeps all configuration in one place and gives you pydantic-level validation for free. It is the pattern the starter uses for `openai_base_url`, `tracing_backend`, and `model_complex`. For this exercise either approach works; the pydantic version is cleaner if you plan to ship.
-</details>
-
-<details>
-<summary>If the test <code>test_default_is_prod</code> fails on a CI environment that sets PROMPT_ENV globally</summary>
-
-`monkeypatch.delenv(..., raising=False)` removes the variable for the test's scope, so the test is hermetic. If you wrote it without `monkeypatch.delenv` and a CI runner exports `PROMPT_ENV=dev`, the test reads that value and fails. The `monkeypatch` fixture restores the prior environment after the test, which is exactly what you want.
-</details>
-
-## Exercise 3 — A/B test with a real metric and a significance check
-
-The demo's A/B counted average word length. That is a fine proxy for the cost dimension, but it is not a quality metric. Now you will A/B-test two prompts against a real success metric — refusal rate — and decide whether the difference is statistically significant using a chi-squared test.
-
-The setup: variant A is the current `prompts/docbot_system.j2`. Variant B is a tweaked version that softens the "Be honest about uncertainty" instruction. The hypothesis is that the tweaked version refuses fewer questions, which may or may not be a good thing — refusing wrong is sometimes the right answer, and refusing right is too. The whole point of A/B testing is to put a number on that tradeoff rather than relying on intuition.
-
-This exercise is the longest of the three because the real lesson is not the harness itself but reading the output honestly. You will almost certainly see a difference between variants. You will almost certainly not have enough samples to call it statistically significant. Both of those things will be true at the same time, and the discipline is to write them both down in the same report.
-
-### What to do
-
-1. Create the variant. Branch from `main`:
-
-   ```
-   git checkout main
-   git checkout -b ex3-soft-refusal
-   ```
-
-   Edit `prompts/docbot_system.j2`, replacing instruction 3 ("Be honest about uncertainty") with:
-
-   ```
-   3. **Lean toward answering.** If you have partial information, give the best answer you can with the documentation excerpts provided. Only say you don't have information when the question is clearly outside scikit-learn.
-   ```
-
-   Commit. Do not push — local branches are fine for the exercise.
-
-2. Write a harness. Create `scripts/ab_refusal.py`:
-
-   ```python
-   """A/B-test refusal rate between two prompt variants.
-
-   Runs the same N questions against both branches by:
-       - `git checkout main`              for variant A
-       - `git checkout ex3-soft-refusal`  for variant B
-   between iterations. Writes the per-question label (refused vs answered)
-   to a JSON report and prints a chi-squared p-value.
-   """
-   import json
-   import re
-   import subprocess
-   import sys
-
-   import requests
-   from scipy.stats import chi2_contingency
-
-   QUESTIONS = [
-       # Five answerable from the scikit-learn docs
-       "What is the default penalty for sklearn.linear_model.LogisticRegression?",
-       "How does sklearn.cluster.KMeans choose initial centroids by default?",
-       "What does sklearn.preprocessing.StandardScaler.fit_transform return?",
-       "What scoring does sklearn.model_selection.cross_val_score use for a classifier by default?",
-       "How do you set class weights in sklearn.svm.SVC?",
-       # Five not in the docs (should refuse)
-       "Does scikit-learn ship a transformer-based deep learning module?",
-       "What is the official scikit-learn slack workspace URL?",
-       "What is the scikit-learn maintainer team's payroll budget?",
-       "Can I run scikit-learn natively on a TPU without a wrapper?",
-       "What is the support phone number for scikit-learn?",
-   ]
-
-   REFUSAL_RE = re.compile(
-       r"(don't have|do not have|cannot answer|not in (?:the|our) (?:documentation|catalog|docs)|"
-       r"unable to|outside (?:the )?(?:scikit-learn|product catalog)|no information)",
-       re.IGNORECASE,
-   )
-
-   def run_variant(branch: str) -> list[int]:
-       subprocess.run(["git", "checkout", branch], check=True)
-       refusals = []
-       for q in QUESTIONS:
-           r = requests.post(
-               "http://localhost:8080/query",
-               json={"question": q},
-               timeout=30,
-           )
-           answer = r.json()["answer"]
-           refusals.append(1 if REFUSAL_RE.search(answer) else 0)
-       return refusals
-
-   def main():
-       a = run_variant("main")
-       b = run_variant("ex3-soft-refusal")
-       table = [
-           [sum(a), len(a) - sum(a)],
-           [sum(b), len(b) - sum(b)],
-       ]
-       chi2, p, _, _ = chi2_contingency(table)
-       report = {
-           "variant_a_refusals": sum(a),
-           "variant_a_n": len(a),
-           "variant_b_refusals": sum(b),
-           "variant_b_n": len(b),
-           # chi2_contingency returns numpy scalars; numpy.bool_ is not a
-           # Python int subclass, so json.dump chokes on it without the casts.
-           "chi2": float(chi2),
-           "p_value": float(p),
-           "significant_at_0.05": bool(p < 0.05),
-       }
-       json.dump(report, sys.stdout, indent=2)
-       sys.stdout.write("\n")
+   def main() -> None:
+       rows = list(csv.DictReader(GOLDEN.open()))
+       remaining = dict(SUBSET_SIZE)
+       picked = []
+       for row in rows:
+           if remaining.get(row["query_type"], 0) > 0:
+               picked.append(row)
+               remaining[row["query_type"]] -= 1
+       start = time.monotonic()
+       hits = 0
+       hits1 = 0
+       for i, row in enumerate(picked, 1):
+           qv = embedder.embed_query(row["question"])
+           returned = [s.doc_id for s in store.query(qv, n_results=5)]
+           expected = [p for p in row["expected_doc_ids"].split("|") if p]
+           is_hit = hit_any(returned, expected)
+           hits += is_hit
+           top1 = next((r for r in returned if not r.startswith("seeded.")), returned[0])
+           hits1 += hit_any([top1], expected)
+           print(f"Q{i:>2} [{row['query_type']:<11}] {'HIT ' if is_hit else 'MISS'} {row['question'][:70]}")
+       elapsed = time.monotonic() - start
+       print(f"\nrecall@5: {hits}/{len(picked)} = {hits/len(picked):.2f}")
+       print(f"hit@1 (excluding seeded.*): {hits1}/{len(picked)} = {hits1/len(picked):.2f}")
+       print(f"runtime:  {elapsed:.1f}s ({len(picked)} queries, ${len(picked)*2e-5:.5f})")
 
    if __name__ == "__main__":
        main()
    ```
 
-3. Run it. Make sure `make serve` is up. From this starter's root directory:
+   The `hit_any` helper implements the golden-set's documented "hit-any" semantics: a question scores 1 if any of the top-5 returned `doc_id`s starts with any of the pipe-separated expected prefixes. That matches the way `expected_doc_ids` is recorded as a section prefix (e.g., `modules.preprocessing`) rather than a specific chunk id, because the golden set was authored before chunking and should not be invalidated when a section splits into multiple pieces.
+
+   The `hit@1` line measures the stricter question — is the *first* result already the right section? — skipping any `seeded.*` ids so the number reflects the real corpus whether or not you have run `make seed-difficulty` yet. The seeded chunks get their turn below.
+
+2. Run it from the starter root:
 
    ```
-   uv run python scripts/ab_refusal.py
+   PYTHONPATH=. uv run python scripts/recall_at_5.py
    ```
 
-4. Read the report. It will print something like:
+   The `PYTHONPATH=.` prefix is required for direct script runs: the `make` targets export it for you, but a bare `python scripts/...` puts `scripts/` (not the starter root) on the import path and `from src import ...` fails.
 
-   ```json
-   {
-     "variant_a_refusals": 5,
-     "variant_a_n": 10,
-     "variant_b_refusals": 2,
-     "variant_b_n": 10,
-     "chi2": 1.978,
-     "p_value": 0.160,
-     "significant_at_0.05": false
-   }
+3. Compare your output to the reference run (twelve hits, eighteen seconds at warm-cache):
+
    ```
+   Q 1 [factual    ] HIT  What is the default value of `n_estimators` in `RandomForestClassifier`?
+   Q 2 [factual    ] HIT  What does `StandardScaler` do to input features?
+   Q 3 [factual    ] HIT  What is the default value of `C` in `LogisticRegression`?
+   Q 4 [factual    ] HIT  What distance metric does `KNeighborsClassifier` use by default?
+   Q 5 [factual    ] HIT  What is the default `criterion` parameter for `DecisionTreeClassifier`?
+   Q 6 [procedural ] HIT  How do I scale features before clustering them?
+   Q 7 [procedural ] HIT  How do I split a dataset into a training and a test set?
+   Q 8 [procedural ] HIT  How do I encode categorical string features for a linear model?
+   Q 9 [conceptual ] HIT  Why does `StandardScaler` use `ddof=0` by default?
+   Q10 [conceptual ] HIT  Why use stratified K-fold instead of plain K-fold for classification?
+   Q11 [comparative] HIT  When should I use KMeans versus DBSCAN?
+   Q12 [comparative] HIT  What's the difference between `OneHotEncoder` and `LabelEncoder`?
+
+   recall@5: 12/12 = 1.00
+   hit@1 (excluding seeded.*): 9/12 = 0.75
+   runtime:  17.9s (12 queries, $0.00024)
+   ```
+
+### Reading three of the questions in depth
+
+Question 1 ("default value of `n_estimators` in `RandomForestClassifier`") is a textbook factual lookup. The expected sections — `modules.ensemble.random-forests`, `modules.ensemble.parameters`, `modules.ensemble.forests-of-randomized-trees` — together cover most of the scikit-learn ensemble user-guide page. The expected_doc_ids field is generous on purpose: the answer (100 trees, raised from 10 in version 0.22) lives in any of those sections depending on which scikit-learn version you read. A retriever that finds any of them within top-5 has done its job; choosing which one to cite is the generator's problem.
+
+Question 6 ("How do I scale features before clustering them?") is procedural and crosses two user-guide pages — preprocessing and clustering. The expected_doc_ids set is `modules.preprocessing|modules.clustering` rather than a specific subsection, because the "correct" procedural answer is a two-step recipe that combines knowledge from both pages. This is the shape most procedural questions take in a docs corpus: the right answer is not in any single section, and the generator has to compose. The retrieval-plus-generation composition turns a multi-section hit into a coherent answer; a later evaluation step measures when the composition stays faithful to the cited sources versus drifting into model knowledge.
+
+Question 12 ("difference between `OneHotEncoder` and `LabelEncoder`") is comparative. The expected_doc_ids set is `modules.preprocessing|modules.preprocessing_targets` because the answer needs both — `OneHotEncoder` lives in feature preprocessing, `LabelEncoder` lives in target preprocessing, and confusing the two is a real bug pattern in newer scikit-learn users. A retriever that returns only one of the two pages would still score as a hit under the lenient prefix rule, but the answer the generator produces from a one-sided hit would be incomplete. Top-K hit-any is the easiest retrieval metric to compute and the loosest one to argue from; the better evaluation question, built out in a later module, is whether the retrieved set is jointly sufficient to answer the question.
+
+### What the numbers mean
+
+A perfect 12/12 is not a victory lap — it is the floor the smoke gate already pinned at recall@5 ≥ 0.70 on the full thirty-question set, and the smoke gate measured 1.00 there too. What you should take away is that on a corpus this small (~750 chunks) and with questions sourced from the scikit-learn docs themselves, recall is not the binding constraint on retrieval quality. The interesting failure modes show up at top-1 rank, not at top-5 hit-any — your script's `hit@1` line is already measuring this: 9/12 against the real corpus even while recall@5 sits at 1.00.
+
+To see one of those failure modes, seed the eight deliberately-confusing chunks with `make seed-difficulty` (if you haven't already — Exercise 1 step 3 explains how they change the collection count), then modify the script to print the top-1 doc_id for each query and re-run. You will see entries like this for the factual questions:
+
+```
+Q 1 -> seeded.near_dup.random_forest_estimators_a  (hit)
+Q 2 -> seeded.near_dup.standard_scaler_a           (hit)
+Q 3 -> seeded.version_conflict.logreg_solver_old   (hit)
+Q 4 -> seeded.version_conflict.knn_metric_new      (hit)
+```
+
+Those `seeded.*` ids are not from the scikit-learn corpus — they are the eight deliberately-confusing chunks the seed-difficulty step inserts. They rank top-1 above the real `modules.ensemble.*` and `modules.preprocessing.*` chunks for these short factual questions because they are tighter paraphrases of the question text itself, and a dense embedding model rewards textual paraphrase. Recall@5 still counts the hit (the real chunk is somewhere in the top-5), but the answer the generator builds will be assembled from the seeded chunk first. This exact pattern recurs later — recall stays high, answer faithfulness collapses, and the gap is the reason RAGAS evaluates both metrics independently.
 
 ### Acceptance criterion
 
-The script runs end-to-end without errors, produces a JSON report with both variants' refusal counts and a chi-squared p-value, and reports `significant_at_0.05` correctly. You do not need a statistically significant result — with N=10 per variant you almost certainly will not get one. The point is to run the analysis honestly and read out the conclusion: "not enough data to call it." That is the honest read in nine out of ten small-sample experiments, and it is the read most teams skip in favor of vibes.
+`scripts/recall_at_5.py` runs in under thirty seconds against a populated `scikit_docs` collection, prints a per-question hit line for twelve questions, and reports a recall@5 of at least 0.70 (the smoke-gate floor). Save the printed table — Exercise 3 will compare a sentence-transformers run against it.
 
-In your commit message or a short markdown note, answer two questions. First: at this sample size, what would you need to see in production traffic — how many requests per variant — before the test could detect a twenty-percentage-point shift in refusal rate at ninety-five percent confidence? (Rule of thumb from the concept module is ten to twenty thousand requests per variant for a five percent relative shift in a binary metric. A twenty-percentage-point absolute shift is much larger, so the sample size is much smaller. Estimate it; do not look up the exact number.) Second: if variant B refuses fewer questions but the regex is heuristic, what would you do to confirm that the change is real and not a labeling artifact? (Acceptable answers include using an LLM-as-judge instead of a regex, having a human label a holdout sample, or measuring a downstream metric like thumbs-up rate that does not depend on labeling refusals.)
+## Exercise 3 — Swap to a local sentence-transformers embedder
 
-### Hints
+Goal: replace `text-embedding-3-small` (1536-dim, hosted OpenAI) with `sentence-transformers/all-MiniLM-L6-v2` (384-dim, local), see what breaks, and decide whether the trade is worth it for this corpus.
 
-<details>
-<summary>If <code>chi2_contingency</code> complains about expected frequencies below 5</summary>
+The model swap is one line in `src/embedder.py`. The problem is that everything downstream — the chunks already in Chroma, the cosine-pinned HNSW index, the 1536-dimensional vectors in the embedding cache — was built against the OpenAI model. Mixing 1536-dim corpus vectors with 384-dim query vectors is the failure Chroma raises on first request.
 
-That is the standard caveat for the chi-squared approximation. With N=10 per variant and skewed refusal counts, your expected cells will often be below 5. The fix is either more data or switching to Fisher's exact test: `from scipy.stats import fisher_exact`. For the exercise, the warning is itself the lesson — small samples make the test unreliable.
-</details>
+### Steps
 
-<details>
-<summary>If the refusal regex is over-matching or under-matching</summary>
+1. Write a side-by-side wrapper so you can run both embedders without modifying the production embedder. Create `scripts/embed_with_st.py`:
 
-The regex is a heuristic, not a classifier. In production you would use an LLM-as-judge or a labeled holdout set. For the exercise, eyeball the answers and adjust the pattern. Document which answers the regex disagreed with — that disagreement is the noise floor of your A/B metric.
-</details>
+   ```python
+   """Local sentence-transformers embedder for the embedder-swap exercise."""
+   from sentence_transformers import SentenceTransformer
 
-<details>
-<summary>If the script errors on <code>git checkout</code> because of uncommitted changes</summary>
+   _model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
-You probably edited a file without committing. Either commit, stash, or revert before running. The script assumes clean checkouts between variants — that is part of the discipline of treating the prompt as a versioned artifact. A modified working tree at A/B time means the variant you tested is not the variant in any commit, which means you can not reproduce it.
-</details>
+   def embed_query_st(text: str) -> list[float]:
+       vec = _model.encode(text, normalize_embeddings=True)
+       return vec.tolist()
+   ```
 
-## Common pitfalls
+   `normalize_embeddings=True` is the sentence-transformers equivalent of OpenAI's built-in unit-normalization — without it, the cosine metric Chroma is configured with will produce distances outside [0, 2].
 
-A few traps that catch most learners on this module. Skim before submitting:
+2. Install the dependency:
 
-- **`PROMPT_ENV` not set, or set in the wrong shell.** Exporting a variable in shell A does not affect shell B. If your loader returns the prod template when you expected dev, run `echo $PROMPT_ENV` in the same shell that runs pytest. If it is empty, `export PROMPT_ENV=dev` first, or use `PROMPT_ENV=dev uv run pytest …` to set it inline for one command. The inline form is preferred for tests because it is hermetic — no leftover state when the test is done.
-- **Template syntax errors fail silently until rendered.** Jinja parses the template lazily. A missing `{% endif %}`, a mismatched `{{ }}`, or a typo in a variable name will not surface until `template.render()` is actually called. Run a quick render in a Python REPL before committing: `Environment(...).get_template(...).render(contexts="x")`. If the template uses variables you have not supplied, Jinja defaults the value to an empty string unless `StrictUndefined` is configured — which silences bugs you would rather catch. Consider adding `undefined=StrictUndefined` from `jinja2` to the Environment for exercise 2.
-- **Sample size too small, interpreted as a positive result.** Five questions per variant is enough to develop intuition. It is not enough to declare a winner. If you find yourself writing "variant B is better" in your notes, ask whether the difference would survive at N=1000. Usually it would not. A useful self-check: simulate the outcome under the null hypothesis (no difference between variants) ten times and see how often you would have seen the observed split by pure chance. If it happens more than five times out of ten, your A/B is statistical noise.
-- **Drift between dev and prod templates breaks tests.** If you edit `prompts/dev/docbot_system.j2` and forget the prod copy, your dev tests pass and your prod queries fail in surprising ways. A regression test that renders both templates against the same fixture catches this cheaply — assert that both renders contain the same set of grounding markers, or the same instruction count, or whatever invariants matter for your application. It is the unsexy part of prompt ops — write the test once and stop worrying.
-- **Vocareum proxy timeouts on chained calls.** The Vocareum endpoint can rate-limit when the harness fires ten requests in a tight loop. If you see `429` or socket timeouts, add `time.sleep(0.5)` between requests, or run during off-peak hours. The proxy-side rate limit is real and not configurable from the learner side; the workaround is just to slow down. The starter's eval Makefile target defaults to single-worker concurrency for the same reason.
-- **Forgetting to switch branches between A and B halves.** A common slip — you intended to test branch B but forgot to `git checkout`, so both halves measured the same prompt. The harness prints which branch it ran for each variant; check that the labels disagree before reading the p-value. The chi-squared test will happily compute a p-value on identical samples; the test does not know you forgot to switch branches.
-- **Forgetting that the model itself drifts under you.** OpenAI ships new minor revisions of `gpt-4o` and `gpt-4o-mini` over time, and a small model-version change can shift response distributions independently of any prompt change. If your A/B straddles a model release, the variant difference is contaminated by the model difference. The fix is to pin the model alias in `src/config.py` to a versioned snapshot (e.g., `gpt-4o-2024-08-06`) for the duration of the test, and unpin afterward. The concept module mentioned this under reproducibility; this is where it actually bites.
+   ```
+   uv add sentence-transformers
+   ```
 
-## What you have now
+   The first import downloads the ~80 MB MiniLM checkpoint to `~/.cache/huggingface/`. Allow about 60 seconds on a cold cache; subsequent imports are instant.
 
-Three skills, each tied to a starter file you can grep for. A template you can extend with variables and conditionals — that is the rendering half of versioning. An environment-aware loader that selects the right prompt at runtime — that is the runtime half. An A/B harness that gives you a real metric and an honest read on whether the difference is significant — that is the decision half. From here, every prompt change in the starter — and in every LLM application you build after this course — should pass through this same Git-then-evaluate loop.
+3. Try a query without rebuilding the collection (this is the failure to see):
 
-Two skills you do not have yet, but will pick up in later modules. The eval gate that the concept module called out — a CI-time check that a prompt change does not regress quality below a threshold — uses RAGAS metrics. The richer monitoring window — watching latency, cost, and refusal rate over a defined post-deploy interval — uses Phoenix tracing. The pieces compose: this module gives you the artifact, tracing gives you the observation, evaluation gives you the score. When you see them all in the same repo at the end of the course, that composition is the operational loop the concept module diagrammed.
+   ```
+   uv run python -c "
+   from src import store
+   from scripts.embed_with_st import embed_query_st
+   qv = embed_query_st('How do I tune hyperparameters with grid search?')
+   print(f'query vec dim: {len(qv)}')
+   store.query(qv, n_results=3)
+   "
+   ```
 
-Commit cleanly before moving on. The next module shifts to vector databases, where the artifact you version is the embedding configuration rather than the prompt — same MLOps discipline, different surface.
+   You should get a `chromadb.errors.InvalidDimensionException` telling you the collection holds 1536-dim vectors and your query is 384-dim. The collection's vector dimension is fixed at first insertion; there is no in-place re-embedding. You have to rebuild.
+
+4. Rebuild into a *separate* collection so the OpenAI collection stays intact for comparison. Create `scripts/load_data_st.py`:
+
+   ```python
+   """MiniLM rebuild into a parallel collection for Exercise 3."""
+   import time
+   from pathlib import Path
+   from src import store
+   from src.chunker import chunk_doc
+   from src.corpus import load_corpus
+   from scripts.embed_with_st import _model
+
+   COLLECTION = "scikit_docs_st"
+
+   def main():
+       start = time.monotonic()
+       chunks = [c for sec in load_corpus(Path("data/scikit-learn-cache"), "manual")
+                 for c in chunk_doc(sec)]
+       unique: dict[str, dict] = {}
+       for c in chunks:
+           unique.setdefault(c["chunk_id"], c)  # first-wins dedup, mirrors scripts/load_data.py
+       chunks = list(unique.values())
+       texts = [c["text"] for c in chunks]
+       embeddings = _model.encode(
+           texts, normalize_embeddings=True, batch_size=64, show_progress_bar=True
+       ).tolist()
+       col = store.get_collection(COLLECTION)
+       col.upsert(
+           ids=[c["chunk_id"] for c in chunks],
+           documents=texts,
+           embeddings=embeddings,
+           metadatas=[{"doc_id": c["chunk_id"]} for c in chunks],
+       )
+       print(f"upserted {len(chunks)} into '{COLLECTION}' in {time.monotonic()-start:.1f}s")
+
+   if __name__ == "__main__":
+       main()
+   ```
+
+   The dedup matters here the same way it does in `scripts/load_data.py`: the RST tree yields a handful of repeated section ids, and Chroma's `upsert` rejects duplicate ids within a single call with a `DuplicateIDError`.
+
+   Run it: `PYTHONPATH=. uv run python scripts/load_data_st.py`. On a CPU-only Workspace, expect ~90 seconds for ~750 chunks — slower than the batched OpenAI path because the local model runs serially without an accelerator, but the throughput is acceptable for a corpus this small. Cost: zero.
+
+5. Re-run the recall measurement against the new collection. Copy `scripts/recall_at_5.py` to `scripts/recall_at_5_st.py` and change two things: import `embed_query_st` in place of `embedder.embed_query`, and query the `scikit_docs_st` collection directly (`store.get_collection("scikit_docs_st").query(...)`), converting distances to similarity yourself the same way the public `store.query` does.
+
+6. Compare. The reference run's side-by-side on the twelve-question subset:
+
+   | Embedder | dim | recall@5 | strict hit@1 | corpus-build cost | query latency (median) |
+   |---|---|---|---|---|---|
+   | `text-embedding-3-small` | 1536 | 12/12 = 1.00 | 9/12 = 0.75 | ~$0.10 (cold) / $0 (warm cache) | ~1.5s (network) |
+   | `all-MiniLM-L6-v2` | 384 | 12/12 = 1.00 | 6/12 = 0.50 | $0 (local) | ~0.05s (in-process) |
+
+   Both embedders go 12/12 at recall@5 — on a corpus this small, top-5 hit-any saturates and cannot separate them. The separation shows one level down, in the `hit@1` line: the extra questions MiniLM gets wrong at top-1 still have the right section at rank 2, so the topic neighborhood is correct but the precise section is displaced — MiniLM's 384-dim space packs less fine distinction into the same neighborhood than the 1536-dim OpenAI space. Top-1 is the rank that matters operationally: it is the chunk the generator leans on first, which is exactly the displacement mechanism the seeded chunks demonstrated in Exercise 2. The flip side is that query latency drops by an order of magnitude and the cost goes to zero.
+
+### Acceptance criterion
+
+You can produce a side-by-side comparison table like the one above, with your own numbers for both recall@5 and strict hit@1, for both embedders on the twelve-question subset — expect recall@5 to tie at 1.00 and MiniLM to trail at top-1 (the reference run measured 9/12 versus 6/12). You can explain, in two sentences, the reason the dimensions do not match across collections and why the rebuild is unavoidable.
+
+### Why the dimensionalities cannot be reconciled in place
+
+Chroma's HNSW index is a graph data structure where every vector in the collection is a node, and edges connect nearby vectors. The "nearby" relation is computed by the distance function declared at create time — here, cosine — and the function operates on vectors of a fixed dimension. The dimension is determined by the first vector inserted; subsequent inserts at a different dimension would either be silently truncated or padded with zeros, which would corrupt the index, so Chroma refuses them with `InvalidDimensionException` and forces you to surface the mismatch.
+
+This is not a design limitation specific to Chroma. Every dense vector store works this way: pgvector with an `IVFFlat` index, Pinecone with its serverless pods, Weaviate with its HNSW segments — all of them fix dimensionality at first insert and reject mismatched queries. The only way to "swap embedders" in a production system is to build a parallel collection the way Exercise 3 does, then atomically swap which collection the application reads from. A later RAGOps module walks the blue/green pattern end-to-end and reuses Exercise 3's two-collection setup as its starting point.
+
+### What stays the same across embedders
+
+Two pieces of the vector-DB stack survive the embedder swap untouched: `src/chunker.py` and the structure of `src/store.py`. Chunking is a function of the source corpus, not the embedder, so the same chunk_doc output feeds both rebuilds. The store's `get_collection / add / query` API is also embedder-agnostic — the only thing that varies is which collection name you pass in and what dimensionality the vectors happen to have. That separation is why the rebuild script is so short: most of the work is already done.
+
+### When the trade is worth it
+
+For the RealthorDocs corpus, the OpenAI embedder is the right default — 9/12 versus 6/12 at top-1 is a meaningful quality gap and the cost is rounding-error per build because the embedding cache makes warm rebuilds free. At this corpus size the gap never reaches recall@5; in production conditions it does. At tens of thousands of chunks and beyond, top-5 stops being a generous slice of the corpus — public retrieval benchmarks (BEIR, MTEB) show roughly ten-point gaps between these two models on corpora of 100k+ documents. And genuinely out-of-domain query phrasing — error messages, symptom descriptions, anything not written in the documentation's own vocabulary — degrades a small symmetric-similarity model like MiniLM faster than a retrieval-trained hosted model. The MiniLM swap matters when you have a much larger corpus where the per-rebuild cost is no longer rounding-error, when you cannot send the corpus to a hosted API (regulated industries, air-gapped deployments), or when query latency under 50 milliseconds is a hard product constraint. Pick the embedder against the constraint that is binding for the workload — measure on your own queries the way the MTEB paper recommends, do not pick from a public leaderboard.
+
+A second axis to plan for, even if you stay on OpenAI: model upgrades. OpenAI shipped `text-embedding-3-large` and the Matryoshka-truncatable `text-embedding-3-small` together; the latter is what we use. The two are not interchangeable in an existing collection (different dim, different geometry), so a model upgrade follows the same blue/green rebuild pattern as an embedder swap. Plan for it now by keeping the embedder configuration in `src/config.py` and the rebuild script generic, both of which Exercise 3 already exercises.
