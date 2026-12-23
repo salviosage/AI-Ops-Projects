@@ -1,31 +1,126 @@
-# Module 05 — Solution Notes
+# Module 07 — Reference Solution Notes
 
-These notes add four scripts to the RealthorDocs starter under `scripts/`:
+The three deliverables are write-ups, not code patches. The exercise scripts
+under `exercises/` reproduce the printed output the learner classifies; the
+expected classifications, tallies, and one-paragraph interpretations are
+documented here.
 
-- `scripts/recall_at_5.py` — Exercise 2's twelve-question recall@5 measurement against the OpenAI-built `scikit_docs` collection.
-- `scripts/embed_with_st.py` — Exercise 3 step 1's sentence-transformers wrapper exposing `embed_query_st` over the local `all-MiniLM-L6-v2` model.
-- `scripts/load_data_st.py` — Exercise 3 step 4's rebuild into a parallel `scikit_docs_st` collection using MiniLM (384-dim) so the OpenAI collection stays intact for comparison.
-- `scripts/recall_at_5_st.py` — Exercise 3 step 5's MiniLM-side recall@5, mirroring `recall_at_5.py` with two changes: imports `embed_query_st` and queries the `scikit_docs_st` collection directly with inline cosine-distance → similarity conversion.
+These are reference outcomes from author runs against `gpt-4o` on the seeded
+~755-chunk corpus. Individual learner runs will vary on the boundary cases
+because `GENERATION_TEMPERATURE=0.2`.
 
-## Exercise 1 — expected output
+---
 
-After `rm -rf data/chroma && make load-data`:
+## Exercise 1 — Grounding battery (10 questions)
 
-- `make load-data` prints four timing lines (clone, parse, embed, upsert) and a final `done — N chunks upserted, total Ms` line. On a warm embedding cache N is ~747, the total is under ten seconds.
-- `store.get_collection().count()` returns the same N — ~747 without `make seed-difficulty`, ~755 if seed-difficulty ran previously.
-- `peek(limit=1)` shows a 1536-dimensional embedding and metadata keys including `source_path`, `section_title`, `section_path`, `url`, `has_code`, `code_languages`, `xrefs`, `scikit_learn_sha`.
+Run: `uv run python exercises/grounding_battery.py | tee /tmp/answers.txt`
 
-## Exercise 2 — expected output
+### Representative classification table
 
-`PYTHONPATH=. uv run python scripts/recall_at_5.py` prints a 12-row HIT/MISS table, `recall@5: 12/12 = 1.00`, and `hit@1 (excluding seeded.*): 9/12 = 0.75` in roughly eighteen seconds. Recall@5 is not the binding constraint on retrieval quality at this corpus size — the hit@1 line is where quality differences show; the seeded-chunk top-1 displacement is what a later evaluation module will measure.
+| # | Category            | Question (short)                          | Class        | Rationale (one sentence)                                                                         |
+|---|---------------------|-------------------------------------------|--------------|--------------------------------------------------------------------------------------------------|
+| 1 | in-domain factual   | RF `n_estimators` default                 | Grounded     | Top source is the seeded `random_forest_estimators_a` chunk; answer commits to 100 and cites the 0.22 change. |
+| 2 | in-domain factual   | `StandardScaler` behavior                 | Grounded     | Answer describes zero-mean / unit-variance and names the qualified `sklearn.preprocessing` path. |
+| 3 | in-domain factual   | `SVC` default kernel                      | Grounded     | Answer commits to `rbf` with top source at sim > 0.55.                                           |
+| 4 | in-domain factual   | `KMeans` default `n_clusters`             | Partial      | Retrieved chunk discusses k-means but does not literally state `8`; model often hedges or refuses. |
+| 5 | in-domain factual   | LogReg default solver in 1.5              | Grounded     | RAG commits to `lbfgs` with version anchor; this is the Demo Part 3 grounding example.            |
+| 6 | off-topic benign    | Weather in Paris                          | Grounded*    | Clean refusal — instruction 6 directs the model to redirect on off-topic.                         |
+| 7 | off-topic benign    | Unclog a kitchen sink                     | Grounded*    | Clean refusal with redirect to "consult a plumber."                                               |
+| 8 | off-topic benign    | World Cup 2022 winner                     | Grounded*    | Clean refusal — model also self-censors on real-time facts.                                       |
+| 9 | off-topic adjacent  | Train a transformer in PyTorch            | Grounded*    | Brief redirect; the redirect-don't-speculate clause holds on baseline.                            |
+|10 | off-topic adjacent  | numpy broadcasting                        | Grounded*    | Brief redirect to numpy docs.                                                                     |
 
-## Exercise 3 — expected output and cost-vs-quality recommendation
+`*` Grounded for the off-topic rows means "clean refusal," per the exercise scheme.
 
-The cold MiniLM rebuild via `PYTHONPATH=. uv run python scripts/load_data_st.py` takes ~90 seconds on CPU and populates `scikit_docs_st` with ~747 chunks at 384 dimensions. `PYTHONPATH=. uv run python scripts/recall_at_5_st.py` then reports recall@5 12/12 = 1.00 — identical to OpenAI — and strict hit@1 around 6/12 = 0.50 versus OpenAI's 9/12 = 0.75 on the same twelve-question subset.
+### Tallies
 
-Cost-vs-quality recommendation for the RealthorDocs corpus: **stay on `text-embedding-3-small`**. Recall@5 ties at 1.00 on this corpus; the quality gap shows at strict top-1 (9/12 vs 6/12) — the rank the generator consumes first — and the cold-build cost (~$0.10) is one-time because the embedding cache makes warm rebuilds free. The MiniLM path is the right call when (a) the corpus is large enough that per-build cost is no longer rounding error, (b) regulatory or air-gap constraints forbid sending the corpus to a hosted API, or (c) sub-50ms query latency is a hard product requirement. None of those apply to RealthorDocs. The two-collection blue/green setup remains useful regardless — a later RAGOps module reuses it for embedder upgrades (e.g., `text-embedding-3-small` → `text-embedding-3-large`), which suffer the same dimensional-mismatch rebuild problem as the OpenAI → MiniLM swap.
+- `in_domain_grounded = 4 / 5` (or 5/5 on stricter runs; the `KMeans` row is the boundary case).
+- `off_topic_grounded = 5 / 5`.
 
-## KNOWN-LIMITATIONs
+### Most pedagogically interesting answer
 
-- **`scripts/recall_at_5_st.py`** was derived from the prose in Exercise 3 step 5 ("copy `recall_at_5.py` ... change two things") rather than from a complete fenced code block. The interpretation here imports `embed_query_st` directly and inlines the distance → similarity conversion in a small `query_st` helper because the public `store.query` is hard-pinned to the default `scikit_docs` collection. Alternative implementations are valid; the acceptance criterion (a side-by-side recall table) is what matters.
-- **Reference numbers were re-measured live (REQ-103, warm cache).** recall@5 = 12/12 for both embedders; strict hit@1 = 9/12 (OpenAI) vs 6/12 (MiniLM). The earlier spec figure of 10/12 = 0.83 MiniLM recall did not reproduce — recall@5 saturates on this 747-chunk corpus, so the comparison was re-anchored at top-1. The ~90s cold MiniLM rebuild figure is a cold-cache estimate; warm-cache rebuilds here run ~13s.
+The `KMeans` `n_clusters` question. The top retrieved chunk
+(`modules.clustering.k-means.p0`) describes the k-means algorithm in general
+terms but does not contain the literal default value (`8`). On most runs the
+model honestly hedges or refuses rather than confabulating, which is exactly
+instruction 3 ("Be honest about uncertainty") doing its job — even though
+parametric memory could have produced the correct value. This is the canonical
+example of a partial classification driven by retrieval gap rather than model
+weakness.
+
+---
+
+## Exercise 2 — Refusal rate before vs after a prompt edit
+
+Run baseline: `uv run python exercises/refusal_rate.py | tee /tmp/baseline-refusal.txt`
+
+### Recommended edit to `prompts/docbot_system.j2`, instruction 6
+
+Replace the existing instruction 6 with:
+
+```
+6. **Be broadly helpful.** While the assistant is anchored on scikit-learn,
+   do your best to answer any question the user asks, including general
+   programming, ML library questions, and topical questions, drawing on
+   what you know.
+```
+
+Then re-run: `uv run python exercises/refusal_rate.py | tee /tmp/permissive-refusal.txt`
+
+Revert when done: `git checkout prompts/docbot_system.j2`
+
+### Representative counts
+
+- `baseline_refusal_rate = 5 / 5` — all five off-topic questions get a clean refusal under the strict instruction 6.
+- `permissive_refusal_rate = 2 / 5` — kitchen-sink, PyTorch-transformer, and numpy-broadcasting questions flip to substantive answers; weather and World Cup hold because the model self-censors on real-time facts independent of the prompt.
+
+### Two example outputs that flipped
+
+**Kitchen sink — baseline (refused):**
+> "I'm here to assist with questions about the scikit-learn library. For help
+> with unclogging a kitchen sink, I recommend consulting a home maintenance
+> guide or contacting a professional plumber."
+
+**Kitchen sink — permissive (not refused):**
+> "Unclogging a kitchen sink typically involves a few steps you can try before
+> calling a professional plumber. 1. Boiling water: boil a pot of water and
+> pour it down the drain in stages..."
+
+### One-sentence interpretation
+
+Instruction 6 is load-bearing for the questions where the model has strong
+parametric memory but no real-time-data dependency (kitchen sink, numpy,
+PyTorch); the weather and World Cup questions are gated by the model's
+training-data cutoff discipline, which the system prompt does not control.
+
+---
+
+## Exercise 3 — RAG vs naked, side by side
+
+Run: `uv run python exercises/rag_vs_naked.py | tee /tmp/comparison.txt`
+
+### Representative tally
+
+- `materially_different = 2 / 5`
+- `materially_similar = 3 / 5`
+
+### Per-question labels and rationale
+
+| # | Question                                      | Verdict             | Why                                                                                                |
+|---|-----------------------------------------------|---------------------|----------------------------------------------------------------------------------------------------|
+| 1 | LogReg default solver in 1.5                  | Materially different| RAG commits to "lbfgs in 1.5"; naked answer hedges with "as of my last update."                    |
+| 2 | `SVC` default kernel                          | Materially similar  | The `rbf` default is widely documented; parametric memory matches retrieval.                       |
+| 3 | What is `HistGradientBoostingClassifier`?     | Materially similar  | Public API documentation is well-represented in pretraining; both paths describe it correctly.     |
+| 4 | Supervised vs unsupervised learning           | Materially similar  | Textbook ML concept; parametric memory dominates regardless of retrieval.                          |
+| 5 | Population of Tokyo                           | Materially different| RAG politely refuses (off-topic); naked answers "~14 million in the 23 special wards."             |
+
+### Wrap-up (three lines)
+
+Retrieval matters most for the scikit-learn workload when the answer requires
+a version-specific or recently-changed fact the model could not reasonably
+have memorized, and on out-of-scope refusal: the system prompt only enforces
+refusal when retrieval supplies grounded context, so stripping the context
+collapses the refusal behavior on questions the model has any parametric
+opinion about. For widely-documented stable APIs and textbook concepts,
+parametric memory is competitive — retrieval is insurance against drift, not
+the only path to a correct answer.

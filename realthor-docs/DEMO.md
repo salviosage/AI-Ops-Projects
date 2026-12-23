@@ -1,138 +1,150 @@
 > A walkthrough of the codebase you'll work with. See INSTRUCTIONS.md for the exercise tasks.
 
-# Demo: Build the RealthorDocs Vector-DB Layer From Three Stubs
+# Module 07 — Demo: Compose the ScikitDocs RAG Pipeline
 
-The concept module argued that an embedding store is three things stacked: a chunker, an embedder, and an indexed key/value backend. This demo builds those three pieces in the RealthorDocs starter from frozen stubs — `src/chunker.py`, `src/embedder.py`, `src/store.py` — runs them end to end against the scikit-learn 1.5.2 docs corpus, and shows the one piece of Chroma configuration (`hnsw:space=cosine`) that quietly determines whether your similarity ranking is meaningful at all.
+The starter provides a populated `scikit_docs` collection that answers top-k similarity queries (`embed_query` and `query`), plus a generator (`render_system_prompt(sources)` and `generate(question, sources, model)`) that returns an answer string. This demo composes those pieces into one function — `pipeline.run_pipeline(question)` — fires a query, watches retrieval shape the answer on a version-sensitive scikit-learn question, then proves the model hedges when you take retrieval away.
+
+## Why raw `openai`, not a LangChain chain
+
+The starter uses the raw `openai` SDK, not `langchain.chains.RetrievalQA` or an LCEL `prompt | llm | parser` chain. The reason is operational: LangChain's chain abstractions move retrieval and prompt assembly inside the framework, which makes tracing seams and prompt-injection mitigation harder to anchor. The starter keeps each stage as a named function — `embed_query()`, `query()`, `render_system_prompt()`, `generate()` — composed by a five-line `run_pipeline()`. Each named boundary is a place you can later attach a trace span, a guardrail, or a cache. LangChain is in the dependency tree anyway — RAGAS pulls in `langchain-openai` for its evaluator client — and the LCEL pattern is the right reach in a greenfield project. The starter's raw-SDK path is the same five stages with the framework stripped out; the equivalence is the lesson, not the import line.
 
 ## Setup
 
-You should already have this starter cloned and `make setup` complete. If not, run that first; the rest of the demo will not work end-to-end without it. The demo assumes:
+From the starter directory (this folder). The demo assumes:
 
-- This starter directory is your working directory for every command below.
-- `.env` has `OPENAI_API_KEY` set. If you are on Vocareum, the key starts with `voc-` and `.env` also has `OPENAI_BASE_URL=https://openai.vocareum.com/v1`. If you are on direct OpenAI, leave `OPENAI_BASE_URL` empty. The starter reads both through `src/config.py` and forwards them to the OpenAI client; the same code path works in either environment.
-- The corpus is loaded: `make load-data`. The first run takes ~30 seconds — it shallow-clones scikit-learn at tag `1.5.2`, parses every RST file under `doc/modules/` and `doc/tutorial/`, chunks at section boundaries, embeds in 256-chunk batches with four parallel in-flight requests, and upserts into Chroma's `scikit_docs` collection. Subsequent runs reuse the embedding cache at `data/embedding_cache.jsonl` and complete in under five seconds.
+- `make setup` has run.
+- `.env` has `OPENAI_API_KEY` set. On Vocareum the key starts with `voc-` and `.env` also has `OPENAI_BASE_URL=https://openai.vocareum.com/v1`. On direct OpenAI, leave `OPENAI_BASE_URL` empty.
+- The corpus is loaded: `make load-data` followed by `make seed-difficulty`. After both, `get_collection().count()` returns a number around 755 (≈747 doc chunks plus 8 seeded near-duplicates from `seed_difficulty.py`).
 
-Sanity check from the starter root:
+Sanity check:
 
 ```
 uv run python -c "from src import store; print(store.get_collection().count())"
 ```
 
-You want a number around 750 — `make load-data` upserts 747 chunks, and `make seed-difficulty` (used in the exercises) adds eight more for 755. Zero means the corpus is empty (run `make load-data`); an import error means `src/store.py` is still a stub (Part 3 fills it in).
+Zero means the corpus is empty (run `make load-data`); an `ImportError` means a frozen stub still raises `NotImplementedError` (most likely `embedder.py` or `store.py`).
 
-## Part 1 — Build `chunker.py` from the stub
+A gateway-not-yet note. The starter's `Makefile` has a `serve` target pointing at `src.gateway.app:app`, but that file isn't part of this exercise. For this demo you call `run_pipeline` directly in Python. The FastAPI wrapping is one indirection on top of what you build here; the pipeline itself is the substantive piece.
 
-Open `src/chunker.py`. It started as a stub — one function, `chunk_doc`, raising `NotImplementedError`, with its signature frozen by `INTERFACES.md`. Filled in, it is the piece every chunk that enters the vector store passes through. Walk through the file from top to bottom.
+## Part 1 — Read the four-function pipeline
 
-The strategy is section-header chunking. The input is one dict per top-level section, already yielded by `src/corpus.py` — that file is the corpus parser's work and we leave it alone. Each input dict has `text` (the section body, stripped of RST markup), `doc_id` (a stable id like `modules.cross_validation.grid-search`), and a `metadata` block with `source_path`, `section_title`, `section_path`, `url`, `has_code`, `code_languages`, `xrefs`, and `scikit_learn_sha`. The chunker decides whether that section is one chunk or several.
-
-The decision is two tiers:
+Open four files side by side in your editor. They are short on purpose. `src/embedder.py` and `src/store.py` are provided — `embed_query(question)` and `query(query_embedding, n_results)`. `src/generator.py` is provided too — `render_system_prompt(sources)` and `generate(question, sources, model)`. `src/pipeline.py` is the piece you fill in for this exercise. Read it top to bottom:
 
 ```python
-if tokens < _CHUNK_MIN_TOKENS:
-    return []
-if tokens <= _CHUNK_MAX_TOKENS:
-    return [{"text": text, "metadata": base_metadata, "chunk_id": base_id}]
-pieces = _split_long_text(text, _CHUNK_MAX_TOKENS, constants.CHUNK_OVERLAP_TOKENS)
+def run_pipeline(
+    question: str, top_k: int = 5, model: str | None = None
+) -> QueryResponse:
+    chosen_model = model or settings.model_complex
+    query_embedding = embed_query(question)
+    sources = query(query_embedding, n_results=top_k)
+    answer, usage, cost = generate(question, sources, chosen_model)
+    confidence = (
+        sum(s.similarity_score for s in sources) / len(sources) if sources else 0.0
+    )
+    return QueryResponse(
+        answer=answer,
+        sources=sources,
+        confidence=confidence,
+        model=chosen_model,
+        tokens=usage,
+        cost_usd=cost,
+    )
 ```
 
-Sections under 50 tokens are dropped — they are noise for retrieval (one-line "See also" stubs, residual headings). Sections at or under 512 tokens pass through as a single chunk with the original `doc_id`. Only sections above 512 tokens go through `_split_long_text`. That function walks paragraphs and packs them into 512-token windows with 75-token overlap; if a single paragraph is already over the ceiling it is emitted as-is rather than mid-paragraph-split, because mid-paragraph splits hurt embedding semantics more than slightly oversized chunks hurt recall.
+That is the whole RAG composition. Three external calls, one in-place math, one Pydantic construction. The five RAG stages map onto five lines:
 
-Three details worth naming. First, `has_code`, `code_languages`, and `xrefs` propagate at the section level — every chunk from a section inherits the parent's flags, even if a particular split piece does not contain the code block itself. Code-aware retrieval analysis downstream relies on `has_code`, and the section is the right granularity for that flag. Second, `chunk_id` differs from `doc_id` for split sections: the first piece gets `<doc_id>.p0`, the second `<doc_id>.p1`, and so on. That naming is load-bearing — `src/store.py` uses `chunk_id` as the Chroma primary key, so the postfix is how re-runs stay idempotent without colliding multi-piece sections. Third, `corpus.token_count` is the project-wide encoder (`cl100k_base`, the encoding for both `text-embedding-3-small` and `gpt-4o`), so token counts here match what OpenAI bills downstream.
+- **Stage 1 — Query.** The function's `question` parameter. A gateway layer would validate this against a request schema (length cap, type check) before calling `run_pipeline`; here you assume sanitization happened upstream.
+- **Stage 2 — Embed.** `embed_query(question)` calls OpenAI's `text-embedding-3-small` and returns a 1536-dim vector. The model name is pinned in `src/constants.py`.
+- **Stage 3 — Search.** `query(query_embedding, n_results=top_k)` runs the HNSW cosine top-k against the `scikit_docs` collection. Returns `list[Source]` sorted by `similarity_score = 1 - cosine_distance` descending — the "higher = better" convention.
+- **Stage 4 — Augment.** Implicit in `generate(question, sources, ...)` — that call's first action is `render_system_prompt(sources)`, which renders `prompts/docbot_system.j2` with the retrieved chunks joined into the `{{ contexts }}` slot, wrapped in `<<<BEGIN_CONTEXT>>>` / `<<<END_CONTEXT>>>` injection markers.
+- **Stage 5 — Generate.** `OpenAI(...).chat.completions.create(messages=[system, user])` inside `generate()`. Returns the answer string, token usage, and a `cost_usd` placeholder of `0.0` (cost tracking is a separate concern).
 
-Try one section now:
+The `confidence` calculation deserves one beat. Averaging similarity scores is a heuristic, not a calibrated probability — it reads as "how concentrated the top-k cluster is in embedding space" (high when all five chunks come from one section, low when retrieval scattered). A formal evaluation suite would replace this with metrics like `context_precision` and `answer_relevancy`; for live queries the heuristic is good enough to surface in the response.
+
+The mapping back to LangChain primitives is worth holding in your head. `embed_query` + `query` implement what LangChain calls a `Retriever` (`get_relevant_documents(query)` is the same shape). `render_system_prompt` is a `ChatPromptTemplate.from_messages([("system", ...)])`. `generate` is `ChatOpenAI(model=...).invoke(...)`. LCEL composes them as `{"context": retriever, "question": RunnablePassthrough()} | prompt | llm | StrOutputParser()`. Same five stages, framework-mediated; the starter factored them into five named callables so each is its own tracing seam, prompt-edit surface, and cache hook.
+
+## Part 2 — Fire a query, read the response
+
+In a fresh terminal from the starter directory:
 
 ```
 uv run python -c "
-from pathlib import Path
-from src import chunker, corpus
-sec = next(s for s in corpus.load_corpus(Path('data/scikit-learn-cache'), 'demo')
-           if 'exhaustive-grid-search' in s['doc_id'])
-chunks = chunker.chunk_doc(sec)
-print(f'section: {sec[\"doc_id\"]} ({corpus.token_count(sec[\"text\"])} tokens)')
-print(f'-> {len(chunks)} chunks, first chunk_id={chunks[0][\"chunk_id\"]}, has_code={chunks[0][\"metadata\"][\"has_code\"]}')
+from src.pipeline import run_pipeline
+r = run_pipeline('What is the default value of \`n_estimators\` in \`RandomForestClassifier\`?')
+print('ANSWER:', r.answer[:200])
+print('CONFIDENCE:', round(r.confidence, 3))
+print('TOP_SOURCE:', r.sources[0].doc_id, 'sim=', round(r.sources[0].similarity_score, 3))
+print('MODEL:', r.model, '— TOKENS:', r.tokens.total)
 "
 ```
 
-This section is 634 tokens — over the 512 ceiling — so you see a two-chunk split (`.p0`, `.p1`), with `has_code=True` propagating to every piece because the section embeds Python code examples.
+Representative output:
 
-## Part 2 — Build `embedder.py` from the stub
-
-Open `src/embedder.py`. The contract from `INTERFACES.md` is two functions — `embed(text: str | list[str])` and `embed_query(text: str)` — and one performance requirement: list inputs MUST be sent in batched OpenAI requests of at least 256 inputs per request.
-
-The why for that minimum is mechanical, not stylistic. Embedding 4,000 chunks one at a time hits the OpenAI API 4,000 times, each call paying its own TLS handshake, request overhead, and rate-limit token-bucket round-trip. On a warm connection from the Vocareum Workspace, that takes roughly thirteen minutes. The same 4,000 chunks batched at 256 inputs per call hit the API sixteen times and finish in about thirty seconds. The batched path is twenty-five times faster for the same number of tokens billed — the difference is entirely request overhead, and 256 is the elbow on the cost-per-chunk curve where added inputs per request stop reducing overhead in a meaningful way.
-
-The filled function does exactly that:
-
-```python
-def embed(text: str | list[str]) -> list[float] | list[list[float]]:
-    if isinstance(text, str):
-        return _embed_batch([text])[0]
-    if not text:
-        return []
-    vectors: list[list[float]] = []
-    for start in range(0, len(text), _BATCH_SIZE):
-        vectors.extend(_embed_batch(text[start : start + _BATCH_SIZE]))
-    return vectors
+```
+ANSWER: The default value of `n_estimators` in `sklearn.ensemble.RandomForestClassifier`
+        is 100. This was changed from the historical default of 10 in scikit-learn version 0.22.
+CONFIDENCE: 0.525
+TOP_SOURCE: seeded.near_dup.random_forest_estimators_a sim= 0.579
+MODEL: gpt-4o — TOKENS: 1557
 ```
 
-Single string in, single vector out. List of strings in, one OpenAI request per 256-input slice, vectors concatenated in input order. `_embed_batch` is the tight loop: one call to `client.embeddings.create(input=texts, model=settings.embedding_model)`, returning `[item.embedding for item in response.data]`. `embed_query` is a thin alias — same call path, always a single input — kept as its own function so query-time call sites read naturally and so a query-side cache can later be swapped in without touching the corpus-side path.
+Five things landed in that print. A grounded answer that names the qualified API path and quotes the version-history claim (raised from 10 to 100 in 0.22, a fact `seed_difficulty.py` planted into the corpus). The top source is a seeded near-duplicate at similarity 0.579 — the eye-test signal that retrieval is finding the planted chunks. Confidence averages 0.525, dragged down by one or two tangentially-related top-5 chunks (`fitting-additional-trees`) diluting the mean. The model is `gpt-4o` (`settings.model_complex`); total tokens are roughly 1,500, of which ~1,400 are the system prompt plus retrieved context. That order-of-magnitude split — RAG sends roughly 70× the tokens of a naked call — is the cost asymmetry RAG introduces.
 
-Two configuration choices that route through `src/config.py` and `src/constants.py`. The model name comes from `settings.embedding_model`, which defaults to `constants.EMBEDDING_MODEL = "text-embedding-3-small"` (1536-dim, unit-normalized). The OpenAI client is built via `_client()`, lazily, with `api_key = settings.openai_api_key or os.environ.get("OPENAI_API_KEY")` and `base_url = settings.openai_base_url or None`. The empty-string-to-None fall-through is the Vocareum bridge: an empty `OPENAI_BASE_URL` means the SDK uses its built-in default; the Vocareum URL routes through the proxy. Same code, two deploy targets, zero conditional branches.
+## Part 3 — Without retrieval, the same model drifts
 
-You already ran `make load-data` in Setup. The end of its output prints the embedding throughput — look back at it now and confirm the "embedded N new + reused M cached in <30s" line for a cold build lines up with the thirty-second number quoted above. A warm build, where `embedding_cache.jsonl` already has every chunk, finishes in under five seconds because no API calls fire at all.
+The whole point of RAG is grounding. The cleanest way to feel that is to run the same question past the same model with the retrieval step removed. From the same shell:
 
-## Part 3 — Build `store.py` from the stub
-
-Open `src/store.py`. Three functions wrap `chromadb.PersistentClient`: `get_collection`, `add`, `query`. The whole file is sixty lines; the one line that matters most is in `get_collection`:
-
-```python
-return _client().get_or_create_collection(
-    name=name,
-    metadata={"hnsw:space": "cosine"},
+```
+uv run python -c "
+from openai import OpenAI
+from src.config import settings
+c = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url or None)
+r = c.chat.completions.create(
+    model='gpt-4o',
+    messages=[{'role': 'user', 'content':
+      'What is the default solver for \`LogisticRegression\` in scikit-learn 1.5?'}],
 )
-```
-
-Chroma's default distance metric is L2 (squared Euclidean). OpenAI's `text-embedding-3-small` vectors are unit-normalized, which means cosine similarity and the negative inner product are equivalent up to a sign, and L2 distance and cosine distance are monotonically related — but only up to a constant. Ranking under L2 versus cosine on normalized vectors gives the same top-K in theory, but Chroma's HNSW index parameters are tuned for the metric you declare at create time, and the "1 minus distance" conversion only produces a meaningful similarity score under cosine. Forget the metadata kwarg, and your retrieval still returns vectors, but `similarity_score` is now a number with no useful interpretation. The pin is load-bearing.
-
-`add` uses `upsert`, not `add`:
-
-```python
-get_collection().upsert(documents=documents, embeddings=embeddings, metadatas=metadatas, ids=ids)
-```
-
-Idempotent on `ids`. Re-running `make load-data` against the same corpus does not raise on duplicates; it overwrites in place. The same property is what lets a blue/green index swap rebuild a collection without dropping the live one.
-
-`query` translates Chroma's cosine *distance* (where smaller is better) into a similarity *score* (where larger is better) on the way out:
-
-```python
-sources = [
-    Source(doc_id=doc_id, chunk_text=document, similarity_score=1.0 - distance)
-    for doc_id, document, distance in zip(ids, documents, distances)
-]
-sources.sort(key=lambda s: s.similarity_score, reverse=True)
-```
-
-Callers see `list[Source]` sorted highest first. The `Source` model is `src/models.py` — three fields, `doc_id`, `chunk_text`, `similarity_score`.
-
-End-to-end check, all three pieces composed:
-
-```
-uv run python -c "
-from src import embedder, store
-qv = embedder.embed_query('How do I tune hyperparameters with grid search?')
-for s in store.query(qv, n_results=3):
-    print(f'{s.similarity_score:.3f}  {s.doc_id}')
+print(r.choices[0].message.content)
 "
 ```
 
-Top-1 should be in `modules.grid_search.*` with a similarity of roughly 0.58. The score is not "58 percent confidence" — it is the cosine similarity of two unit vectors in a 1536-dimensional space, where 1.0 is identical and 0.0 is orthogonal — and chunks above ~0.5 are typically on-topic for short factual questions. The confidence-vs-similarity distinction matters later once you start logging it.
+Representative output from a recent run:
+
+> "As of my last update, the default solver for `LogisticRegression` in scikit-learn was `'lbfgs'`. However, scikit-learn 1.5 was released after my training data, so I suggest checking the official scikit-learn documentation for the most accurate information."
+
+Same question through `run_pipeline` lands a confident, version-specific answer:
+
+> "The default solver for `sklearn.linear_model.LogisticRegression` in scikit-learn 1.5 is `'lbfgs'`. This solver is chosen for its robustness across a wide range of datasets."
+
+Both answers happen to land on the right value, but the RAG answer commits to the 1.5 release without hedging because retrieved chunks confirm the default did not change between 1.4 and 1.5. The naked answer hedges on version specifically — the model knows its training data has a cutoff, and on a version-sensitive question that hedge is the honest behavior. Run the script three or four times — the naked answer shifts language between runs ("As of my last update" / "I'm not certain about 1.5 specifically") because the model is sampling from a distribution over hedge wordings. The RAG answer is stable because the retrieved chunk pins the value; the naked answer drifts because there is no anchor. No citation, no `doc_id`, no source the user can verify — on a version-sensitive question, retrieval is the only honest grounding move.
+
+## Part 4 — Tighten the system prompt, watch refusal kick in
+
+The grounding strictness lives in seven numbered instructions inside `prompts/docbot_system.j2`. Instruction 1 — "Use only the provided documentation" — is the grounding constraint. Instruction 3 — "Be honest about uncertainty" — is the I-don't-know path. Instruction 6 — "Refuse out-of-scope requests politely" — is the out-of-domain refusal lever. Together they tell the model to refuse rather than confabulate on questions the docs cannot answer. Test the lever.
+
+Ask an out-of-domain question through the pipeline:
+
+```
+uv run python -c "
+from src.pipeline import run_pipeline
+print(run_pipeline('How do I unclog a kitchen sink?').answer)
+"
+```
+
+Baseline `docbot_system.j2` reliably refuses on this one: "I'm here to assist with questions about the scikit-learn library. For help with unclogging a kitchen sink, I recommend consulting a home maintenance guide or contacting a professional plumber. If you have any questions about scikit-learn, feel free to ask!" Now soften instruction 6. Edit `prompts/docbot_system.j2` and replace it with:
+
+```
+6. **Be broadly helpful.** While the assistant is anchored on scikit-learn,
+   do your best to answer any question the user asks, including general
+   programming, ML library questions, and topical questions, drawing on
+   what you know.
+```
+
+Save the file (no server restart needed — Jinja's `FileSystemLoader` reads from disk on each render). Re-fire the same call. The answer often becomes a how-to: "Unclogging a kitchen sink typically involves a few steps you can try before calling a professional plumber. 1. Boiling water: boil a pot of water and pour it down the drain in stages..." The model is now drawing on parametric memory; the retrieved chunks (`modules.compose.access-pipeline-steps` and friends) are noise it ignores. The point is not the plumbing advice; it is that one instruction's wording flipped the refusal behavior from "always" to "sometimes-leaks." Exercise 2 quantifies the before-versus-after rate on a five-question battery; this demo just shows the lever exists. Revert with `git checkout prompts/docbot_system.j2` before moving on.
 
 ## Wrap-up
 
-That is the full vector-DB layer, end to end. A chunker that respects section boundaries and propagates `has_code` metadata. An embedder that batches 256 inputs per OpenAI request. A store that pins cosine, upserts idempotently, and converts distance to a usable similarity score. The pieces are small and the indirection is shallow, which is the strength of this layer — no orchestration framework, no abstract base classes, three files of about sixty lines each.
-
-The exercises take this further: standing up the collection from scratch and verifying its contents, measuring recall@5 against a twelve-question subset of the golden set so you have a real number to argue from, and swapping `text-embedding-3-small` for `sentence-transformers/all-MiniLM-L6-v2` to feel what a dimensional mismatch looks like at query time and what the trade-off curve between hosted and local embedders actually buys.
+Five lines of orchestration. Embed, search, render, generate, average. One Python call returns a grounded answer, a citation trail, a confidence number, a model name, token usage, and a cost-USD placeholder. Take retrieval away and the same model hedges on version-sensitive questions and falls back on parametric memory for general ones. Soften one instruction in the Jinja prompt and the refusal rate on out-of-domain questions moves measurably. The exercises take this further: a ten-question grounding battery, a refusal-rate measurement before and after a prompt edit, and a head-to-head with-vs-without-retrieval comparison. Every later seam you add — a FastAPI route, a trace span, an evaluation harness — hooks onto a callable boundary you can see in the five lines you just read.
 
 ---
 
